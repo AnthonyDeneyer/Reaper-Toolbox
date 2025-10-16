@@ -86,7 +86,9 @@ function Core.CalculateTimeline(itemConfigs, groupSpacing, alignToSeconds)
                 -- Move to next position
                 currentPosition = currentPosition + config.length + config.spacing
 
-                if alignToSeconds then
+                -- Only align to seconds if spacing > 0
+                -- If spacing = 0, items are back-to-back regardless of alignment setting
+                if alignToSeconds and config.spacing > 0 then
                     currentPosition = Core.RoundToNextSecond(currentPosition)
                 end
             end
