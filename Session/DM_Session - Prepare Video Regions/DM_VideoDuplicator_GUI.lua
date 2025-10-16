@@ -3,6 +3,10 @@
 
 local GUI = {}
 
+-- Drag-drop constants
+local DROP_LINE_COLOR = 0xFFFFFFFF  -- White insertion line
+local PAYLOAD_TYPE = "VIDEO_DUP_ITEM"
+
 -- Initialize ImGui context
 function GUI.Init()
     local ctx = reaper.ImGui_CreateContext('DM Video Duplicator')
@@ -29,6 +33,62 @@ function GUI.DrawItemRow(state, index, config)
     local changed = false
 
     reaper.ImGui_PushID(ctx, index)
+
+    -- Make the entire row selectable for drag-drop
+    reaper.ImGui_Selectable(ctx, "##row", false, reaper.ImGui_SelectableFlags_SpanAllColumns())
+
+    -- Drag source
+    if reaper.ImGui_BeginDragDropSource(ctx) then
+        reaper.ImGui_SetDragDropPayload(ctx, PAYLOAD_TYPE, tostring(index))
+        reaper.ImGui_Text(ctx, config.name)
+        reaper.ImGui_EndDragDropSource(ctx)
+    end
+
+    -- Drop target
+    reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_DragDropTarget(), 0x00000000) -- Transparent
+    if reaper.ImGui_BeginDragDropTarget(ctx) then
+        local minX, minY = reaper.ImGui_GetItemRectMin(ctx)
+        local maxX, maxY = reaper.ImGui_GetItemRectMax(ctx)
+        local _, mouseY = reaper.ImGui_GetMousePos(ctx)
+        local drawList = reaper.ImGui_GetWindowDrawList(ctx)
+
+        -- Calculate drop position (before or after)
+        local itemHeight = maxY - minY
+        local relativeY = (mouseY - minY) / itemHeight
+        local dropBefore = relativeY < 0.5
+
+        -- Draw insertion line
+        if dropBefore then
+            reaper.ImGui_DrawList_AddLine(drawList, minX, minY, maxX, minY, DROP_LINE_COLOR, 2)
+        else
+            reaper.ImGui_DrawList_AddLine(drawList, minX, maxY, maxX, maxY, DROP_LINE_COLOR, 2)
+        end
+
+        -- Accept payload
+        local ret, payload = reaper.ImGui_AcceptDragDropPayload(ctx, PAYLOAD_TYPE)
+        if ret then
+            local draggedIndex = tonumber(payload)
+            local targetIndex = dropBefore and index or (index + 1)
+
+            -- Adjust target if dragging down
+            if draggedIndex < targetIndex then
+                targetIndex = targetIndex - 1
+            end
+
+            -- Reorder items
+            if draggedIndex ~= targetIndex then
+                local item = table.remove(state.itemConfigs, draggedIndex)
+                table.insert(state.itemConfigs, targetIndex, item)
+                changed = true
+            end
+        end
+
+        reaper.ImGui_EndDragDropTarget(ctx)
+    end
+    reaper.ImGui_PopStyleColor(ctx, 1)
+
+    -- Draw row content on same line
+    reaper.ImGui_SameLine(ctx, 0)
 
     -- Column 1: Active checkbox
     reaper.ImGui_AlignTextToFramePadding(ctx)
@@ -150,7 +210,8 @@ function GUI.Draw(state, Core)
         reaper.ImGui_Separator(ctx)
 
         -- Global settings section
-        if reaper.ImGui_CollapsingHeader(ctx, "Global Settings", reaper.ImGui_TreeNodeFlags_DefaultOpen()) then
+        reaper.ImGui_SetNextItemOpen(ctx, true, reaper.ImGui_Cond_Once())
+        if reaper.ImGui_CollapsingHeader(ctx, "Global Settings") then
             -- Group spacing
             reaper.ImGui_Text(ctx, "Spacing between groups (seconds):")
             reaper.ImGui_SameLine(ctx)
@@ -172,7 +233,8 @@ function GUI.Draw(state, Core)
         end
 
         -- Items list section
-        if reaper.ImGui_CollapsingHeader(ctx, "Items Configuration", reaper.ImGui_TreeNodeFlags_DefaultOpen()) then
+        reaper.ImGui_SetNextItemOpen(ctx, true, reaper.ImGui_Cond_Once())
+        if reaper.ImGui_CollapsingHeader(ctx, "Items Configuration") then
             if #state.itemConfigs == 0 then
                 reaper.ImGui_TextDisabled(ctx, "No items selected. Please select items in the timeline.")
             else
@@ -191,7 +253,8 @@ function GUI.Draw(state, Core)
 
                 -- Scrollable region for items
                 local availWidth, availHeight = reaper.ImGui_GetContentRegionAvail(ctx)
-                local itemsHeight = math.min(availHeight - 250, 300)
+                -- Reserve space for bulk action buttons (30px) + padding (10px) + action buttons section (80px)
+                local itemsHeight = availHeight - 120
 
                 if reaper.ImGui_BeginChild(ctx, "ItemsList", availWidth, itemsHeight, 1) then
                     for i, config in ipairs(state.itemConfigs) do
@@ -245,8 +308,7 @@ function GUI.Draw(state, Core)
 
         if reaper.ImGui_Button(ctx, "Apply", 120, 30) then
             if state.previewTimeline then
-                local itemCount = Core.ApplyTimeline(state.previewTimeline)
-                reaper.ShowConsoleMsg(string.format("DM Video Duplicator: Created %d items\n", itemCount))
+                Core.ApplyTimeline(state.previewTimeline)
                 state.isOpen = false
             end
         end
@@ -260,10 +322,6 @@ function GUI.Draw(state, Core)
         if reaper.ImGui_Button(ctx, "Cancel", 120, 30) then
             state.isOpen = false
         end
-
-        -- Help text
-        reaper.ImGui_Separator(ctx)
-        reaper.ImGui_TextDisabled(ctx, "Tip: Select items in timeline, configure settings, then click Apply")
 
         reaper.ImGui_End(ctx)
     end
