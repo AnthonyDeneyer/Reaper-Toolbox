@@ -23,7 +23,9 @@ function GUI.Init()
         previewIssues = {},
         -- Track selection state for auto-refresh
         lastSelectionCount = 0,
-        lastSelectedItems = {}
+        lastSelectedItems = {},
+        -- Multi-selection state
+        selectedIndices = {}
     }
 end
 
@@ -31,64 +33,9 @@ end
 function GUI.DrawItemRow(state, index, config)
     local ctx = state.ctx
     local changed = false
+    local isSelected = state.selectedIndices[index] or false
 
     reaper.ImGui_PushID(ctx, index)
-
-    -- Make the entire row selectable for drag-drop
-    reaper.ImGui_Selectable(ctx, "##row", false, reaper.ImGui_SelectableFlags_SpanAllColumns())
-
-    -- Drag source
-    if reaper.ImGui_BeginDragDropSource(ctx) then
-        reaper.ImGui_SetDragDropPayload(ctx, PAYLOAD_TYPE, tostring(index))
-        reaper.ImGui_Text(ctx, config.name)
-        reaper.ImGui_EndDragDropSource(ctx)
-    end
-
-    -- Drop target
-    reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_DragDropTarget(), 0x00000000) -- Transparent
-    if reaper.ImGui_BeginDragDropTarget(ctx) then
-        local minX, minY = reaper.ImGui_GetItemRectMin(ctx)
-        local maxX, maxY = reaper.ImGui_GetItemRectMax(ctx)
-        local _, mouseY = reaper.ImGui_GetMousePos(ctx)
-        local drawList = reaper.ImGui_GetWindowDrawList(ctx)
-
-        -- Calculate drop position (before or after)
-        local itemHeight = maxY - minY
-        local relativeY = (mouseY - minY) / itemHeight
-        local dropBefore = relativeY < 0.5
-
-        -- Draw insertion line
-        if dropBefore then
-            reaper.ImGui_DrawList_AddLine(drawList, minX, minY, maxX, minY, DROP_LINE_COLOR, 2)
-        else
-            reaper.ImGui_DrawList_AddLine(drawList, minX, maxY, maxX, maxY, DROP_LINE_COLOR, 2)
-        end
-
-        -- Accept payload
-        local ret, payload = reaper.ImGui_AcceptDragDropPayload(ctx, PAYLOAD_TYPE)
-        if ret then
-            local draggedIndex = tonumber(payload)
-            local targetIndex = dropBefore and index or (index + 1)
-
-            -- Adjust target if dragging down
-            if draggedIndex < targetIndex then
-                targetIndex = targetIndex - 1
-            end
-
-            -- Reorder items
-            if draggedIndex ~= targetIndex then
-                local item = table.remove(state.itemConfigs, draggedIndex)
-                table.insert(state.itemConfigs, targetIndex, item)
-                changed = true
-            end
-        end
-
-        reaper.ImGui_EndDragDropTarget(ctx)
-    end
-    reaper.ImGui_PopStyleColor(ctx, 1)
-
-    -- Draw row content on same line
-    reaper.ImGui_SameLine(ctx, 0)
 
     -- Column 1: Active checkbox
     reaper.ImGui_AlignTextToFramePadding(ctx)
@@ -99,9 +46,118 @@ function GUI.DrawItemRow(state, index, config)
     end
     reaper.ImGui_SameLine(ctx, 50)
 
-    -- Column 2: Item name
-    reaper.ImGui_AlignTextToFramePadding(ctx)
-    reaper.ImGui_Text(ctx, config.name)
+    -- Column 2: Item name (with selection)
+    reaper.ImGui_SetNextItemWidth(ctx, 240)
+    if reaper.ImGui_Selectable(ctx, config.name, isSelected, 0, 240, 0) then
+        -- Handle selection
+        if reaper.ImGui_IsKeyDown(ctx, reaper.ImGui_Mod_Ctrl()) then
+            state.selectedIndices[index] = not state.selectedIndices[index]
+        elseif reaper.ImGui_IsKeyDown(ctx, reaper.ImGui_Mod_Shift()) and state.lastClickedIndex then
+            local startIdx = math.min(state.lastClickedIndex, index)
+            local endIdx = math.max(state.lastClickedIndex, index)
+            for i = startIdx, endIdx do
+                state.selectedIndices[i] = true
+            end
+        else
+            state.selectedIndices = {}
+            state.selectedIndices[index] = true
+        end
+        state.lastClickedIndex = index
+    end
+
+    -- Drag source
+    if reaper.ImGui_BeginDragDropSource(ctx) then
+        local selectedCount = 0
+        for _ in pairs(state.selectedIndices) do
+            selectedCount = selectedCount + 1
+        end
+
+        if isSelected and selectedCount > 1 then
+            reaper.ImGui_SetDragDropPayload(ctx, PAYLOAD_TYPE, tostring(index))
+            reaper.ImGui_Text(ctx, string.format("%d items", selectedCount))
+        else
+            reaper.ImGui_SetDragDropPayload(ctx, PAYLOAD_TYPE, tostring(index))
+            reaper.ImGui_Text(ctx, config.name)
+        end
+        reaper.ImGui_EndDragDropSource(ctx)
+    end
+
+    -- Drop target
+    reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_DragDropTarget(), 0x00000000)
+    if reaper.ImGui_BeginDragDropTarget(ctx) then
+        local minX, minY = reaper.ImGui_GetItemRectMin(ctx)
+        local maxX, maxY = reaper.ImGui_GetItemRectMax(ctx)
+        maxX = minX + 600 -- Extend line across
+        local _, mouseY = reaper.ImGui_GetMousePos(ctx)
+        local drawList = reaper.ImGui_GetWindowDrawList(ctx)
+
+        local itemHeight = maxY - minY
+        local relativeY = (mouseY - minY) / itemHeight
+        local dropBefore = relativeY < 0.5
+
+        if dropBefore then
+            reaper.ImGui_DrawList_AddLine(drawList, minX, minY, maxX, minY, DROP_LINE_COLOR, 2)
+        else
+            reaper.ImGui_DrawList_AddLine(drawList, minX, maxY, maxX, maxY, DROP_LINE_COLOR, 2)
+        end
+
+        local ret, payload = reaper.ImGui_AcceptDragDropPayload(ctx, PAYLOAD_TYPE)
+        if ret then
+            local draggedIndex = tonumber(payload)
+            local selectedCount = 0
+            local selectedItems = {}
+            for idx in pairs(state.selectedIndices) do
+                selectedCount = selectedCount + 1
+                table.insert(selectedItems, idx)
+            end
+            table.sort(selectedItems)
+
+            if state.selectedIndices[draggedIndex] and selectedCount > 1 then
+                local itemsToMove = {}
+                for i = #selectedItems, 1, -1 do
+                    local idx = selectedItems[i]
+                    table.insert(itemsToMove, 1, table.remove(state.itemConfigs, idx))
+                end
+
+                local targetIndex = dropBefore and index or (index + 1)
+                local removedBefore = 0
+                for _, idx in ipairs(selectedItems) do
+                    if idx < targetIndex then
+                        removedBefore = removedBefore + 1
+                    end
+                end
+                targetIndex = targetIndex - removedBefore
+
+                for i, item in ipairs(itemsToMove) do
+                    table.insert(state.itemConfigs, targetIndex + i - 1, item)
+                end
+
+                local newSelection = {}
+                for i = 0, #itemsToMove - 1 do
+                    newSelection[targetIndex + i] = true
+                end
+                state.selectedIndices = newSelection
+                changed = true
+            else
+                local targetIndex = dropBefore and index or (index + 1)
+                if draggedIndex < targetIndex then
+                    targetIndex = targetIndex - 1
+                end
+
+                if draggedIndex ~= targetIndex then
+                    local item = table.remove(state.itemConfigs, draggedIndex)
+                    table.insert(state.itemConfigs, targetIndex, item)
+                    state.selectedIndices = {}
+                    state.selectedIndices[targetIndex] = true
+                    changed = true
+                end
+            end
+        end
+
+        reaper.ImGui_EndDragDropTarget(ctx)
+    end
+    reaper.ImGui_PopStyleColor(ctx, 1)
+
     reaper.ImGui_SameLine(ctx, 300)
 
     -- Column 3: Copies
@@ -238,6 +294,68 @@ function GUI.Draw(state, Core)
             if #state.itemConfigs == 0 then
                 reaper.ImGui_TextDisabled(ctx, "No items selected. Please select items in the timeline.")
             else
+
+                -- Batch controls for selected items
+                local selectedCount = 0
+                for _ in pairs(state.selectedIndices) do
+                    selectedCount = selectedCount + 1
+                end
+
+                if selectedCount > 1 then
+                    reaper.ImGui_Text(ctx, string.format("Batch Edit (%d items selected):", selectedCount))
+                    reaper.ImGui_SameLine(ctx)
+
+                    -- Batch: Toggle Active
+                    if reaper.ImGui_Button(ctx, "Toggle Active") then
+                        for idx in pairs(state.selectedIndices) do
+                            if state.itemConfigs[idx] then
+                                state.itemConfigs[idx].active = not state.itemConfigs[idx].active
+                                changed = true
+                            end
+                        end
+                    end
+                    reaper.ImGui_SameLine(ctx)
+
+                    -- Batch: Set Copies
+                    reaper.ImGui_Text(ctx, "Copies:")
+                    reaper.ImGui_SameLine(ctx)
+                    reaper.ImGui_SetNextItemWidth(ctx, 60)
+                    state.batchCopies = state.batchCopies or 3
+                    local rv, newBatchCopies = reaper.ImGui_DragInt(ctx, "##batchCopies", state.batchCopies, 0.1, 1, 100)
+                    if rv then
+                        state.batchCopies = newBatchCopies
+                        for idx in pairs(state.selectedIndices) do
+                            if state.itemConfigs[idx] then
+                                state.itemConfigs[idx].copies = newBatchCopies
+                                changed = true
+                            end
+                        end
+                    end
+                    reaper.ImGui_SameLine(ctx)
+
+                    -- Batch: Set Spacing
+                    reaper.ImGui_Text(ctx, "Spacing:")
+                    reaper.ImGui_SameLine(ctx)
+                    reaper.ImGui_SetNextItemWidth(ctx, 80)
+                    state.batchSpacing = state.batchSpacing or 1.0
+                    local rv, newBatchSpacing = reaper.ImGui_DragDouble(ctx, "##batchSpacing", state.batchSpacing, 0.01, 0, 60, "%.2f")
+                    if rv then
+                        state.batchSpacing = newBatchSpacing
+                        for idx in pairs(state.selectedIndices) do
+                            if state.itemConfigs[idx] then
+                                state.itemConfigs[idx].spacing = newBatchSpacing
+                                changed = true
+                            end
+                        end
+                    end
+
+                    if changed then
+                        GUI.UpdatePreview(state, Core)
+                    end
+
+                    reaper.ImGui_Separator(ctx)
+                end
+
                 -- Header row
                 reaper.ImGui_AlignTextToFramePadding(ctx)
                 reaper.ImGui_Text(ctx, "Active")
@@ -253,8 +371,7 @@ function GUI.Draw(state, Core)
 
                 -- Scrollable region for items
                 local availWidth, availHeight = reaper.ImGui_GetContentRegionAvail(ctx)
-                -- Reserve space for bulk action buttons (30px) + padding (10px) + action buttons section (80px)
-                local itemsHeight = availHeight - 120
+                local itemsHeight = availHeight - 80
 
                 if reaper.ImGui_BeginChild(ctx, "ItemsList", availWidth, itemsHeight, 1) then
                     for i, config in ipairs(state.itemConfigs) do
