@@ -1,4 +1,4 @@
-# DM Video Duplicator
+# DM Session - Prepare Video Regions
 
 A powerful Reaper script for automating the duplication and organization of media items (video, audio, MIDI) with intelligent spacing, automatic region creation, and marker placement.
 
@@ -21,12 +21,12 @@ A powerful Reaper script for automating the duplication and organization of medi
 ## Installation
 
 1. Copy all files to your Reaper Scripts folder:
-   - `DM_VideoDuplicator_main.lua`
-   - `DM_VideoDuplicator_Core.lua`
-   - `DM_VideoDuplicator_GUI.lua`
+   - `DM_Session - Prepare Video Regions.lua`
+   - `DM_Session - Prepare Video Regions_Core.lua`
+   - `DM_Session - Prepare Video Regions_GUI.lua`
 
 2. In Reaper: Actions > Show action list > New action > Load ReaScript
-3. Select `DM_VideoDuplicator_main.lua`
+3. Select `DM_Session - Prepare Video Regions.lua`
 4. (Optional) Assign a keyboard shortcut or toolbar button
 
 ## Usage
@@ -122,9 +122,9 @@ Markers: Placed at each item start and end position
 ### File Structure
 
 ```
-DM_VideoDuplicator_main.lua       # Entry point, initialization, main loop
-DM_VideoDuplicator_Core.lua       # Core logic: calculation, duplication, validation
-DM_VideoDuplicator_GUI.lua        # ReaImGui interface and state management
+DM_Session - Prepare Video Regions.lua       # Entry point, initialization, main loop
+DM_Session - Prepare Video Regions_Core.lua  # Core logic: calculation, duplication, validation
+DM_Session - Prepare Video Regions_GUI.lua   # ReaImGui interface and state management
 ```
 
 ## Technical Details

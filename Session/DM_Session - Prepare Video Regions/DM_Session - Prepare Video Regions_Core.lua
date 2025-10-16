@@ -1,4 +1,4 @@
--- DM_VideoDuplicator_Core.lua
+-- DM_Session - Prepare Video Regions_Core.lua
 -- Core logic for item duplication, timeline calculation, and region/marker creation
 
 local Core = {}
@@ -203,7 +203,7 @@ function Core.ApplyTimeline(timeline)
     end
 
     reaper.UpdateArrange()
-    reaper.Undo_EndBlock("DM Video Duplicator: Process Items", -1)
+    reaper.Undo_EndBlock("DM Session - Prepare Video Regions", -1)
 
     return #newItems
 end

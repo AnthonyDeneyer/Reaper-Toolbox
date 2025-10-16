@@ -1,15 +1,15 @@
--- DM_VideoDuplicator_GUI.lua
+-- DM_Session - Prepare Video Regions_GUI.lua
 -- ReaImGui interface for item duplication configuration
 
 local GUI = {}
 
 -- Drag-drop constants
 local DROP_LINE_COLOR = 0xFFFFFFFF  -- White insertion line
-local PAYLOAD_TYPE = "VIDEO_DUP_ITEM"
+local PAYLOAD_TYPE = "PREPARE_REGIONS_ITEM"
 
 -- Initialize ImGui context
 function GUI.Init()
-    local ctx = reaper.ImGui_CreateContext('DM Video Duplicator')
+    local ctx = reaper.ImGui_CreateContext('DM Session - Prepare Video Regions')
 
     return {
         ctx = ctx,
@@ -258,7 +258,7 @@ function GUI.Draw(state, Core)
 
     reaper.ImGui_SetNextWindowSize(ctx, 800, 600, reaper.ImGui_Cond_FirstUseEver())
 
-    local visible, open = reaper.ImGui_Begin(ctx, 'DM Video Duplicator', true)
+    local visible, open = reaper.ImGui_Begin(ctx, 'DM Session - Prepare Video Regions', true)
 
     if visible then
         -- Header
