@@ -16,7 +16,10 @@ function GUI.Init()
             alignToSeconds = true
         },
         previewTimeline = nil,
-        previewIssues = {}
+        previewIssues = {},
+        -- Track selection state for auto-refresh
+        lastSelectionCount = 0,
+        lastSelectedItems = {}
     }
 end
 
@@ -27,54 +30,96 @@ function GUI.DrawItemRow(state, index, config)
 
     reaper.ImGui_PushID(ctx, index)
 
-    -- Active checkbox
+    -- Column 1: Active checkbox
+    reaper.ImGui_AlignTextToFramePadding(ctx)
     local rv, newActive = reaper.ImGui_Checkbox(ctx, "##active", config.active)
     if rv then
         config.active = newActive
         changed = true
     end
+    reaper.ImGui_SameLine(ctx, 50)
 
-    reaper.ImGui_SameLine(ctx)
-
-    -- Item name (non-editable)
-    reaper.ImGui_SetNextItemWidth(ctx, 200)
+    -- Column 2: Item name
+    reaper.ImGui_AlignTextToFramePadding(ctx)
     reaper.ImGui_Text(ctx, config.name)
+    reaper.ImGui_SameLine(ctx, 300)
 
-    reaper.ImGui_SameLine(ctx)
-
-    -- Number of copies
-    reaper.ImGui_SetNextItemWidth(ctx, 80)
-    reaper.ImGui_Text(ctx, "Copies:")
-    reaper.ImGui_SameLine(ctx)
+    -- Column 3: Copies
     reaper.ImGui_SetNextItemWidth(ctx, 60)
-    local rv, newCopies = reaper.ImGui_InputInt(ctx, "##copies", config.copies)
-    if rv and newCopies >= 1 and newCopies <= 100 then
+    local rv, newCopies = reaper.ImGui_DragInt(ctx, "##copies", config.copies, 0.1, 1, 100)
+    if rv then
         config.copies = newCopies
         changed = true
     end
+    reaper.ImGui_SameLine(ctx, 380)
 
-    reaper.ImGui_SameLine(ctx)
-
-    -- Spacing
-    reaper.ImGui_Text(ctx, "Spacing (s):")
-    reaper.ImGui_SameLine(ctx)
+    -- Column 4: Spacing
     reaper.ImGui_SetNextItemWidth(ctx, 80)
-    local rv, newSpacing = reaper.ImGui_InputDouble(ctx, "##spacing", config.spacing, 0.1, 1.0, "%.2f")
-    if rv and newSpacing >= 0 and newSpacing <= 60 then
+    local rv, newSpacing = reaper.ImGui_DragDouble(ctx, "##spacing", config.spacing, 0.01, 0, 60, "%.2f")
+    if rv then
         config.spacing = newSpacing
         changed = true
     end
+    reaper.ImGui_SameLine(ctx, 480)
 
-    reaper.ImGui_SameLine(ctx)
-
-    -- Duration display
-    reaper.ImGui_TextDisabled(ctx, string.format("(Duration: %.2fs)", config.length))
+    -- Column 5: Duration display
+    reaper.ImGui_AlignTextToFramePadding(ctx)
+    reaper.ImGui_TextDisabled(ctx, string.format("%.2fs", config.length))
 
     reaper.ImGui_PopID(ctx)
 
     return changed
 end
 
+
+-- Check if selection has changed
+function GUI.CheckSelectionChanged(state)
+    local currentCount = reaper.CountSelectedMediaItems(0)
+
+    -- Quick check: if count changed, selection definitely changed
+    if currentCount ~= state.lastSelectionCount then
+        state.lastSelectionCount = currentCount
+        return true
+    end
+
+    -- If count is same, check if actual items are different
+    local currentItems = {}
+    for i = 0, currentCount - 1 do
+        local item = reaper.GetSelectedMediaItem(0, i)
+        currentItems[i] = item
+    end
+
+    -- Compare with last selection
+    for i = 0, currentCount - 1 do
+        if currentItems[i] ~= state.lastSelectedItems[i] then
+            state.lastSelectedItems = currentItems
+            return true
+        end
+    end
+
+    return false
+end
+
+-- Refresh item list from current selection, preserving settings where possible
+function GUI.RefreshItemList(state, Core)
+    local newConfigs = Core.GetSelectedItems()
+
+    -- Try to preserve existing settings for items that are still selected
+    for _, newConfig in ipairs(newConfigs) do
+        for _, oldConfig in ipairs(state.itemConfigs) do
+            if newConfig.item == oldConfig.item then
+                -- Preserve user settings
+                newConfig.copies = oldConfig.copies
+                newConfig.spacing = oldConfig.spacing
+                newConfig.active = oldConfig.active
+                break
+            end
+        end
+    end
+
+    state.itemConfigs = newConfigs
+    GUI.UpdatePreview(state, Core)
+end
 
 -- Update preview
 function GUI.UpdatePreview(state, Core)
@@ -89,6 +134,11 @@ end
 -- Main GUI loop
 function GUI.Draw(state, Core)
     local ctx = state.ctx
+
+    -- Auto-refresh list if selection changed
+    if GUI.CheckSelectionChanged(state) then
+        GUI.RefreshItemList(state, Core)
+    end
 
     reaper.ImGui_SetNextWindowSize(ctx, 800, 600, reaper.ImGui_Cond_FirstUseEver())
 
@@ -127,7 +177,16 @@ function GUI.Draw(state, Core)
                 reaper.ImGui_TextDisabled(ctx, "No items selected. Please select items in the timeline.")
             else
                 -- Header row
-                reaper.ImGui_Text(ctx, "Active  Item Name                        Copies    Spacing    Duration")
+                reaper.ImGui_AlignTextToFramePadding(ctx)
+                reaper.ImGui_Text(ctx, "Active")
+                reaper.ImGui_SameLine(ctx, 50)
+                reaper.ImGui_Text(ctx, "Item Name")
+                reaper.ImGui_SameLine(ctx, 300)
+                reaper.ImGui_Text(ctx, "Copies")
+                reaper.ImGui_SameLine(ctx, 380)
+                reaper.ImGui_Text(ctx, "Spacing")
+                reaper.ImGui_SameLine(ctx, 480)
+                reaper.ImGui_Text(ctx, "Duration")
                 reaper.ImGui_Separator(ctx)
 
                 -- Scrollable region for items
@@ -194,13 +253,6 @@ function GUI.Draw(state, Core)
 
         if not canApply then
             reaper.ImGui_EndDisabled(ctx)
-        end
-
-        reaper.ImGui_SameLine(ctx)
-
-        if reaper.ImGui_Button(ctx, "Refresh Items", 120, 30) then
-            state.itemConfigs = Core.GetSelectedItems()
-            GUI.UpdatePreview(state, Core)
         end
 
         reaper.ImGui_SameLine(ctx)
