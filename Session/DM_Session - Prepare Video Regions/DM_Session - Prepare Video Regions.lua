@@ -40,21 +40,10 @@ local function Init()
         return false
     end
 
-    -- Check if there are selected items
-    local itemCount = reaper.CountSelectedMediaItems(0)
-    if itemCount == 0 then
-        reaper.ShowMessageBox(
-            "Please select at least one item in the timeline before running this script.",
-            "No Items Selected",
-            0
-        )
-        return false
-    end
-
     -- Initialize GUI state
     state = GUI.Init()
 
-    -- Load selected items
+    -- Load selected items (can be empty)
     state.itemConfigs = Core.GetSelectedItems()
 
     -- Generate initial preview
