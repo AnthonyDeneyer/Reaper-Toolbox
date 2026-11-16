@@ -6,6 +6,7 @@
 --     euclidiens concentriques (Pulse, Step, Rotation) fusionnés sur un
 --     cycle (temps, mesure, 2 / 4 mesures, pattern) ; polyrythmes ;
 --     classiques euclidiens (Toussaint) ; Legato. Gardé dans le pattern.
+--     Dans une fenêtre volante (Generate rhythm l'ouvre / la ferme).
 --   + Pattern : Ctrl+Z / Ctrl+Y défont les éditions du pattern (courbe,
 --     rythme, limites, réglages), Apply et Reset ; historique vide :
 --     l'undo de REAPER.
@@ -3780,6 +3781,7 @@ end
 -- chaque changement régénère le rythme, qui reste éditable à la main.
 local MAX_CIRCLES = 4
 local gen_sel = 1          -- le cercle sélectionné
+local gen_open = false     -- la fenêtre volante du générateur est-elle ouverte ?
 
 local GEN_CYCLES = {
   { label = 'Cycle: 1 beat', beats = 1, tip = 'Each circle turns once per beat.' },
@@ -3942,12 +3944,24 @@ end
 -- choisi à droite ; chaque réglage régénère le rythme en direct.
 local function generator_button(ctx, p)
   local changed, released = false, false
-  if solid_button(ctx, 'Generate rhythm##patgen', 0, 0) then
-    p.gen = p.gen or default_gen()
-    ImGui.OpenPopup(ctx, 'pat_gen')
+  if solid_button(ctx, 'Generate rhythm##patgen', 0, 0, gen_open) then
+    gen_open = not gen_open
+    if gen_open then
+      -- À côté de la souris à la première ouverture ; ensuite, où on l'a laissée.
+      local mx, my = ImGui.GetMousePos(ctx)
+      ImGui.SetNextWindowPos(ctx, mx + 20, my - CIRCLE_SIZE - 80, sym('Cond_FirstUseEver') or 0)
+    end
   end
-  tip(ctx, 'Builds the rhythm of pattern ' .. p.name .. ' from up to 4 Euclidean circles (Pulse, Step, Rotation), merged together, as in Tessera.')
-  if not ImGui.BeginPopup(ctx, 'pat_gen') then return false, false end
+  tip(ctx, 'Opens the rhythm generator in its own window: up to 4 Euclidean circles (Pulse, Step, Rotation), merged together, as in Tessera. It edits the current pattern.')
+  if not gen_open then return false, false end
+
+  -- LA FENÊTRE VOLANTE : elle suit le pattern courant (son nom au titre ;
+  -- "###" garde la même fenêtre d'un pattern à l'autre).
+  local flags = (sym('WindowFlags_AlwaysAutoResize') or 0) | (sym('WindowFlags_NoCollapse') or 0)
+  local visible, open = ImGui.Begin(ctx, 'Rhythm generator  ·  pattern ' .. p.name .. '###pat_gen_window', true, flags)
+  if open == false then gen_open = false end
+  -- ReaImGui : End seulement si Begin a retourné true.
+  if not visible then return false, false end
   p.gen = p.gen or default_gen()
   local G = p.gen
   local rounded = {}
@@ -4035,7 +4049,7 @@ local function generator_button(ctx, p)
     ImGui.PopTextWrapPos(ctx)
   end
   ImGui.EndGroup(ctx)
-  ImGui.EndPopup(ctx)
+  ImGui.End(ctx)
   return changed, released
 end
 
@@ -4380,7 +4394,9 @@ end
 -- a changé) remet faders et vue sur l'état restauré. Rien pendant un geste
 -- en cours : son point d'undo n'existe pas encore.
 local function undo_shortcuts(ctx)
-  local focus = sym('FocusedFlags_RootAndChildWindows') or 0
+  -- N'importe quelle fenêtre de l'outil (la principale, ou la fenêtre
+  -- volante du générateur).
+  local focus = sym('FocusedFlags_AnyWindow') or sym('FocusedFlags_RootAndChildWindows') or 0
   if not ImGui.IsWindowFocused(ctx, focus) or ImGui.IsAnyItemActive(ctx) then return end
   local mods = ImGui.GetKeyMods(ctx)
   if mods & ImGui.Mod_Ctrl == 0 then return end
