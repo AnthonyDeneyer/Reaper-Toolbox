@@ -1,10 +1,11 @@
 -- @description DM MIDI Performance Editor
 -- @author DM
--- @version 3.6
+-- @version 3.7
 -- @changelog
---   + Pattern : générateur de rythme -- Metric (densité, syncope, hasard),
---     Euclidean (rotation), grooves connus (tresillo, claves, bossa,
---     cinquillo, samba...), Legato, Reroll.
+--   + Pattern : générateur de rythme à la Tessera -- jusqu'à 4 cercles
+--     euclidiens concentriques (Pulse, Step, Rotation) fusionnés sur un
+--     cycle (temps, mesure, 2 / 4 mesures, pattern) ; polyrythmes ;
+--     classiques euclidiens (Toussaint) ; Legato. Gardé dans le pattern.
 --   + Pattern : Ctrl+Z / Ctrl+Y défont les éditions du pattern (courbe,
 --     rythme, limites, réglages), Apply et Reset ; historique vide :
 --     l'undo de REAPER.
@@ -1151,8 +1152,15 @@ local function patterns_to_text(pats)
     local rh = {}
     for _, r in ipairs(p.rhythm) do rh[#rh + 1] = string.format('%d,%d', r.step, r.len) end
     local R = p.limits or pat_default_limits()
+    -- Le générateur (cercles "pulses,steps,rot;...", cycle, legato), s'il a servi.
+    local g, gc = p.gen, {}
+    if g then
+      for _, c in ipairs(g.circles) do gc[#gc + 1] = string.format('%d,%d,%d', c.pulses, c.steps, c.rot) end
+    end
     out[#out + 1] = table.concat({ p.name, p.bars, p.grid, p.range, table.concat(rh, ';'), pts_to_text(p.motion),
-                                   pts_to_text(R.floor), pts_to_text(R.ceil), R.op }, '|')
+                                   pts_to_text(R.floor), pts_to_text(R.ceil), R.op,
+                                   table.concat(gc, ';'), g and g.cycle or '',
+                                   g and string.format('%.3f', g.legato or 0) or '' }, '|')
   end
   return table.concat(out, '#')
 end
@@ -1173,6 +1181,14 @@ local function patterns_from_text(s)
       p.limits = pat_default_limits(f[9])
       p.limits.floor = pts_from_text(f[7]) or p.limits.floor
       p.limits.ceil = pts_from_text(f[8]) or p.limits.ceil
+      local circles = {}
+      for k, n, r in (f[10] or ''):gmatch('(%d+),(%d+),(%d+)') do
+        circles[#circles + 1] = { pulses = tonumber(k), steps = math.max(1, tonumber(n)), rot = tonumber(r) }
+      end
+      if #circles > 0 then
+        p.gen = { circles = circles, cycle = clamp(math.floor(tonumber(f[11]) or 2), 1, 5),
+                  legato = clamp(tonumber(f[12]) or 0, 0, 1) }
+      end
       pats[#pats + 1] = p
     end
   end
@@ -3100,6 +3116,10 @@ local function copy_pattern(p, name)
   local R = p.limits or PAT_POLISH.default_limits()
   np.limits = PAT_POLISH.default_limits(R.op)
   np.limits.floor, np.limits.ceil = copy_pts(R.floor), copy_pts(R.ceil)
+  if p.gen then
+    np.gen = { cycle = p.gen.cycle, legato = p.gen.legato, circles = {} }
+    for i, c in ipairs(p.gen.circles) do np.gen.circles[i] = { pulses = c.pulses, steps = c.steps, rot = c.rot } end
+  end
   return np
 end
 
@@ -3679,7 +3699,7 @@ local function load_into(p, text)
   local src = patterns_from_text(text)[1]
   if not src then return false end
   p.bars, p.grid, p.range = src.bars, src.grid, src.range
-  p.rhythm, p.motion, p.limits = src.rhythm, src.motion, src.limits
+  p.rhythm, p.motion, p.limits, p.gen = src.rhythm, src.motion, src.limits, src.gen
   return true
 end
 
@@ -3750,167 +3770,272 @@ local function library_row(ctx, p, lw)
   return changed
 end
 
--- LE GÉNÉRATEUR DE RYTHME (designer, 2026-11-16). Il remplit le rythme du
--- pattern courant, à sa grille et sa longueur, mesure par mesure :
---  * Metric : les pas les plus forts de la mesure (temps, puis croches,
---    doubles...) selon Density ; Syncopation préfère les pas faibles ;
---    Vary mélange un peu de hasard (seed, Reroll) ;
---  * Euclidean : N coups répartis le plus également possible sur la mesure
---    (Density = N / pas), Rotate les décale ;
---  * les rythmes connus, écrits en doubles croches sur 4 temps et posés
---    sur la grille (tresillo, clave, bossa...).
--- Legato allonge chaque note vers la suivante.
-local GEN_STYLES = {
-  { key = 'metric', label = 'Metric', tip = 'The strongest steps of the bar first (beats, then 8ths, 16ths...). Syncopation favours the weak steps instead.' },
-  { key = 'euclid', label = 'Euclidean', tip = 'N hits spread as evenly as possible over the bar (Density sets N). Rotate shifts them. Gives most world-music grooves.' },
-  { key = 'x...x...x...x...', label = 'Four on the floor', tip = 'Every beat.' },
-  { key = '..x...x...x...x.', label = 'Offbeats', tip = 'The 8th between the beats.' },
-  { key = 'x..x..x.x..x..x.', label = 'Tresillo', tip = '3-3-2: the Cuban / reggaeton / pop basic.' },
-  { key = 'x..x..x...x.x...', label = 'Son clave 3-2', tip = 'The son clave, 3 side first.' },
-  { key = '..x.x...x..x..x.', label = 'Son clave 2-3', tip = 'The son clave, 2 side first.' },
-  { key = 'x..x...x..x.x...', label = 'Rumba clave', tip = 'Like the son clave, with the third hit pushed late.' },
-  { key = 'x..x..x...x..x..', label = 'Bossa nova', tip = 'The bossa nova clave.' },
-  { key = 'x.xx.xx.x.xx.xx.', label = 'Cinquillo', tip = 'The Cuban cinquillo: long-short-long-short-long.' },
-  { key = 'x.....x.........', label = 'Charleston', tip = 'Beat 1 and the "and" of 2.' },
-  { key = 'x.x.xx.x.xx.x.x.', label = 'Samba', tip = 'A samba / partido-alto feel.' },
-  { key = 'x..x..x..x..x.x.', label = 'Afro 12/8 feel', tip = 'A bell pattern feel squeezed on a straight bar.' },
+-- LE GÉNÉRATEUR DE RYTHME, à la Tessera (designer, 2026-11-16) : jusqu'à
+-- 4 CERCLES euclidiens concentriques -- chacun Pulse (coups), Step (pas du
+-- cercle), Rotation -- qui font tous un tour en un même CYCLE (un temps,
+-- une mesure...). Fusion par expansion temporelle : le pas i d'un cercle
+-- de n pas tombe à i / n du cycle, posé sur la grille du pattern ; deux
+-- cercles qui coïncident ne font qu'une note. Des pas différents (3 et 4)
+-- donnent les polyrythmes. Le réglage est gardé dans le pattern (p.gen) :
+-- chaque changement régénère le rythme, qui reste éditable à la main.
+local MAX_CIRCLES = 4
+local gen_sel = 1          -- le cercle sélectionné
+
+local GEN_CYCLES = {
+  { label = 'Cycle: 1 beat', beats = 1, tip = 'Each circle turns once per beat.' },
+  { label = 'Cycle: 1 bar', bars = 1, tip = 'Each circle turns once per bar.' },
+  { label = 'Cycle: 2 bars', bars = 2, tip = 'Each circle turns once every 2 bars.' },
+  { label = 'Cycle: 4 bars', bars = 4, tip = 'Each circle turns once every 4 bars.' },
+  { label = 'Cycle: whole pattern', whole = true, tip = 'Each circle turns once over the whole pattern.' },
 }
 
-local gen = { style = 1, density = 0.5, sync = 0.0, vary = 0.2, rotate = 0, legato = 0.0,
-              seed = 1, vary_bars = false }
+-- Les classiques euclidiens (Toussaint), et quelques superpositions.
+local GEN_PRESETS = {
+  { label = 'Four on the floor  E(4,16)', c = { { 4, 16, 0 } } },
+  { label = 'Four + offbeats', c = { { 4, 16, 0 }, { 4, 16, 2 } } },
+  { label = 'Tresillo  E(3,8)', c = { { 3, 8, 0 } } },
+  { label = 'Cinquillo  E(5,8)', c = { { 5, 8, 0 } } },
+  { label = 'Bossa nova  E(5,16)', c = { { 5, 16, 0 } } },
+  { label = 'Samba  E(7,16)', c = { { 7, 16, 0 } } },
+  { label = 'West African bell  E(7,12)', c = { { 7, 12, 0 } } },
+  { label = 'Cumbia  E(3,4)', c = { { 3, 4, 0 } } },
+  { label = 'Khafif-e-ramal  E(2,5)', c = { { 2, 5, 0 } } },
+  { label = 'Ruchenitza  E(4,7)', c = { { 4, 7, 0 } } },
+  { label = 'Aksak  E(4,9)', c = { { 4, 9, 0 } } },
+  { label = '3 against 2', c = { { 2, 2, 0 }, { 3, 3, 0 } } },
+  { label = '3 against 4', c = { { 4, 4, 0 }, { 3, 3, 0 } } },
+  { label = 'Tresillo + four on the floor', c = { { 4, 16, 0 }, { 3, 8, 0 } } },
+}
 
--- Le poids métrique d'une position dans la mesure (0..1).
-local function metric_weight(qn, bar_qn, beat_qn)
-  local function on(unit) local r = qn / unit; return math.abs(r - math.floor(r + 0.5)) < 1e-6 end
-  if on(bar_qn) then return 1.0 end
-  if on(bar_qn / 2) and bar_qn / 2 >= beat_qn - 1e-6 and on(beat_qn) then return 0.85 end
-  if on(beat_qn) then return 0.7 end
-  if on(beat_qn / 2) then return 0.45 end
-  if on(beat_qn / 4) then return 0.25 end
-  return 0.1
+local function default_gen()
+  return { circles = { { pulses = 3, steps = 8, rot = 0 } }, cycle = 2, legato = 0 }
 end
 
-local function generate_rhythm(p)
-  local steps = pattern_steps(p, psnap)
-  local step_qn = PAT_GRIDS[p.grid].qn
+-- Le motif d'un cercle : hits[i] (0..n-1). Euclidien (Bjorklund) ; la
+-- rotation avance les coups dans le sens des aiguilles, comme Tessera.
+local function circle_hits(c)
+  local n = clamp(math.floor(c.steps), 1, 64)
+  local k = clamp(math.floor(c.pulses), 0, n)
+  local r = math.floor(c.rot) % n
+  local hits = {}
+  if k > 0 then
+    for j = 0, n - 1 do
+      if (j * k) % n < k then hits[(j + r) % n] = true end
+    end
+  end
+  return hits, n
+end
+
+-- La durée d'un cycle, en noires.
+local function cycle_qn(p)
+  local cy = GEN_CYCLES[p.gen.cycle] or GEN_CYCLES[2]
   local bar_qn = psnap and psnap.bar_qn or 4
   local beat_qn = (psnap and psnap.denom) and 4 / psnap.denom or 1
-  local style = GEN_STYLES[gen.style] or GEN_STYLES[1]
-  -- Pas par mesure ; sous une mesure par pas (grille 1/1...), tout le pattern.
-  local per_bar = math.floor(bar_qn / step_qn + 1e-6)
-  if per_bar < 1 then per_bar = steps end
-  local on = {}
+  if cy.whole then return pattern_steps(p, psnap) * PAT_GRIDS[p.grid].qn end
+  if cy.beats then return cy.beats * beat_qn end
+  return cy.bars * bar_qn
+end
 
-  local function bar_hits(bar)
-    local hits = {}
-    local seed = gen.seed + (gen.vary_bars and bar * 101 or 0)
-    if style.key == 'metric' then
-      local scored = {}
-      for i = 0, per_bar - 1 do
-        local w = metric_weight(i * step_qn, bar_qn, beat_qn)
-        local score = w * (1 - gen.sync) + (1 - w) * gen.sync + rnd(seed, i) * gen.vary * 0.5
-        scored[#scored + 1] = { i = i, score = score }
-      end
-      table.sort(scored, function(a, b) return a.score > b.score end)
-      local k = math.floor(gen.density * per_bar + 0.5)
-      for j = 1, math.min(k, #scored) do hits[scored[j].i] = true end
-    elseif style.key == 'euclid' then
-      local k = math.floor(gen.density * per_bar + 0.5)
-      if k > 0 then
-        for i = 0, per_bar - 1 do
-          local j = (i - gen.rotate) % per_bar
-          if (j * k) % per_bar < k then hits[i] = true end
-        end
-      end
-    else
-      -- Un rythme connu : ses doubles croches, posées sur la grille, en
-      -- boucle de 4 temps ; Rotate le décale d'un pas de grille.
-      local src = style.key
-      local cycle = 4
-      for j = 1, #src do
-        if src:sub(j, j) == 'x' then
-          local base = (j - 1) * 0.25
-          local q = base
-          while q < bar_qn - 1e-6 do
-            local i = math.floor(q / step_qn + 0.5)
-            if i < per_bar then hits[(i + gen.rotate) % per_bar] = true end
-            q = q + cycle
-          end
-        end
+-- Le rythme de p, depuis ses cercles. Retourne les cercles qui ne tombent
+-- pas juste sur la grille (arrondis), pour le dire.
+local function generate_rhythm(p)
+  p.gen = p.gen or default_gen()
+  local steps = pattern_steps(p, psnap)
+  local step_qn = PAT_GRIDS[p.grid].qn
+  local total = steps * step_qn
+  local cyc = math.max(step_qn, cycle_qn(p))
+  local on, rounded = {}, {}
+  local q0 = 0
+  while q0 < total - 1e-9 do
+    for ci, c in ipairs(p.gen.circles) do
+      local hits, n = circle_hits(c)
+      for i in pairs(hits) do
+        local x = (q0 + cyc * i / n) / step_qn
+        local s = math.floor(x + 0.5)
+        if math.abs(x - s) > 1e-6 then rounded[ci] = true end
+        if s < steps then on[s] = true end
       end
     end
-    return hits
+    q0 = q0 + cyc
   end
-
-  local bar = 0
-  local first = bar_hits(0)
-  for b0 = 0, steps - 1, per_bar do
-    local hits = gen.vary_bars and bar_hits(bar) or first
-    for i in pairs(hits) do
-      if b0 + i < steps then on[b0 + i] = true end
-    end
-    bar = bar + 1
-  end
-
   local list = {}
   for s = 0, steps - 1 do if on[s] then list[#list + 1] = s end end
   local rhythm = {}
   for k, s in ipairs(list) do
     local gap = (list[k + 1] or steps) - s
-    rhythm[#rhythm + 1] = { step = s, len = clamp(math.floor(gap * gen.legato + 0.5), 1, gap) }
+    rhythm[#rhythm + 1] = { step = s, len = clamp(math.floor(gap * (p.gen.legato or 0) + 0.5), 1, gap) }
   end
   p.rhythm = rhythm
+  return rounded
 end
 
--- Le bouton et sa fenêtre : chaque réglage régénère en direct.
+-- LES CERCLES : le plus grand dehors (le premier), "+" au centre pour en
+-- ajouter, clic sur un anneau pour le choisir.
+local CIRCLE_SIZE = 230
+local function circles_view(ctx, p)
+  local changed = false
+  local size = CIRCLE_SIZE
+  ImGui.InvisibleButton(ctx, '##gencircles', size, size)
+  local hovered = ImGui.IsItemHovered(ctx)
+  local x0, y0 = ImGui.GetItemRectMin(ctx)
+  local dl = ImGui.GetWindowDrawList(ctx)
+  local cx, cy = x0 + size / 2, y0 + size / 2
+  local R, gap = size / 2 - 12, 22
+  local mx, my = ImGui.GetMousePos(ctx)
+  local dist = math.sqrt((mx - cx) ^ 2 + (my - cy) ^ 2)
+  local circles = p.gen.circles
+  gen_sel = clamp(gen_sel, 1, #circles)
+
+  -- Le "+" au centre.
+  local plus_r = 13
+  local on_plus = hovered and dist <= plus_r and #circles < MAX_CIRCLES
+  if #circles < MAX_CIRCLES then
+    ImGui.DrawList_AddCircleFilled(dl, cx, cy, plus_r, on_plus and hover_of(P.accent) or P.bg)
+    ImGui.DrawList_AddCircle(dl, cx, cy, plus_r, P.accent, 0, 1.5)
+    ImGui.DrawList_AddLine(dl, cx - 6, cy, cx + 6, cy, P.text, 2.0)
+    ImGui.DrawList_AddLine(dl, cx, cy - 6, cx, cy + 6, P.text, 2.0)
+  end
+
+  -- L'anneau sous la souris.
+  local ring_hover = nil
+  if hovered and not on_plus then
+    for i = 1, #circles do
+      if math.abs(dist - (R - (i - 1) * gap)) <= gap / 2 then ring_hover = i end
+    end
+  end
+
+  if hovered and ImGui.IsMouseClicked(ctx, 0) then
+    if on_plus then
+      local s = circles[gen_sel] or { pulses = 3, steps = 8, rot = 0 }
+      circles[#circles + 1] = { pulses = s.pulses, steps = s.steps, rot = s.rot }
+      gen_sel, changed = #circles, true
+    elseif ring_hover then
+      gen_sel = ring_hover
+    end
+  end
+
+  -- Les anneaux, du plus petit au plus grand pour que le choisi soit dessus.
+  for i = #circles, 1, -1 do
+    local c = circles[i]
+    local r = R - (i - 1) * gap
+    local sel, lit = i == gen_sel, i == ring_hover
+    local alpha = sel and 0xFF or (lit and 0xC0 or 0x70)
+    ImGui.DrawList_AddCircle(dl, cx, cy, r, with_alpha(sel and P.stroke_strong or P.stroke, alpha), 0, sel and 1.5 or 1.0)
+    local hits, n = circle_hits(c)
+    for j = 0, n - 1 do
+      local a = -math.pi / 2 + 2 * math.pi * j / n
+      local px, py = cx + r * math.cos(a), cy + r * math.sin(a)
+      if hits[j] then
+        local rr = sel and 5.5 or 4.0
+        ImGui.DrawList_AddCircleFilled(dl, px, py, rr, with_alpha(P.accent, alpha))
+        ImGui.DrawList_AddCircle(dl, px, py, rr, with_alpha(P.text, sel and 0xC0 or 0x50), 0, 1.0)
+      else
+        ImGui.DrawList_AddCircleFilled(dl, px, py, sel and 2.6 or 2.0, with_alpha(P.muted, alpha))
+      end
+    end
+  end
+  if on_plus then tip(ctx, 'Add a circle (up to 4): its hits are merged with the others.') end
+  return changed
+end
+
+-- Le bouton et sa fenêtre : les cercles à gauche, les réglages du cercle
+-- choisi à droite ; chaque réglage régénère le rythme en direct.
 local function generator_button(ctx, p)
   local changed, released = false, false
-  if solid_button(ctx, 'Generate rhythm##patgen', 0, 0) then ImGui.OpenPopup(ctx, 'pat_gen') end
-  tip(ctx, 'Fills the rhythm of pattern ' .. p.name .. ' automatically: metric, euclidean, or a well-known groove (clave, tresillo, bossa...). Every setting updates it live.')
-  if ImGui.BeginPopup(ctx, 'pat_gen') then
-    local function regen() generate_rhythm(p); changed = true end
-    local sc, si = combo(ctx, '##genstyle', GEN_STYLES, gen.style, 220)
-    if sc then gen.style = si; regen(); released = true end
-    tip(ctx, 'The kind of rhythm.')
-    local style = GEN_STYLES[gen.style]
-    local is_metric, is_euclid = style.key == 'metric', style.key == 'euclid'
+  if solid_button(ctx, 'Generate rhythm##patgen', 0, 0) then
+    p.gen = p.gen or default_gen()
+    ImGui.OpenPopup(ctx, 'pat_gen')
+  end
+  tip(ctx, 'Builds the rhythm of pattern ' .. p.name .. ' from up to 4 Euclidean circles (Pulse, Step, Rotation), merged together, as in Tessera.')
+  if not ImGui.BeginPopup(ctx, 'pat_gen') then return false, false end
+  p.gen = p.gen or default_gen()
+  local G = p.gen
+  local rounded = {}
+  local function regen() rounded = generate_rhythm(p); changed = true end
 
-    local function slider(label, key, lo, hi, fmt, enabled, tipt)
-      if not enabled then ImGui.BeginDisabled(ctx) end
-      ImGui.SetNextItemWidth(ctx, 220)
-      local c, v = ImGui.SliderDouble(ctx, label, gen[key], lo, hi, fmt)
-      tip(ctx, tipt)
-      if c then gen[key] = v; regen() end
-      if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
-      if not enabled then ImGui.EndDisabled(ctx) end
-    end
-    slider('Density', 'density', 0, 1, '%.2f', is_metric or is_euclid,
-           'How many steps of each bar are played (0 to all).')
-    slider('Syncopation', 'sync', 0, 1, '%.2f', is_metric,
-           'Metric only: 0 plays the strong steps (beats), 1 the weak ones (off-beats, in-between 16ths).')
-    slider('Vary', 'vary', 0, 1, '%.2f', is_metric,
-           'Metric only: a bit of chance in which steps are chosen (Reroll for another draw).')
-    if is_metric then ImGui.BeginDisabled(ctx) end
-    ImGui.SetNextItemWidth(ctx, 220)
-    local rc, rv = ImGui.SliderInt(ctx, 'Rotate', gen.rotate, 0, 15, '%d steps')
-    tip(ctx, 'Shifts the hits later by grid steps (Euclidean and well-known grooves).')
-    if rc then gen.rotate = rv; regen() end
-    if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
-    if is_metric then ImGui.EndDisabled(ctx) end
-    slider('Legato', 'legato', 0, 1, '%.2f', true,
-           '0: every note one step long. 1: every note held until the next one.')
+  if circles_view(ctx, p) then regen(); released = true end
+  ImGui.SameLine(ctx, 0, 12)
+  ImGui.BeginGroup(ctx)
+  local w = 230
+  local c = G.circles[gen_sel]
 
-    local vb, vbv = ImGui.Checkbox(ctx, 'Different every bar', gen.vary_bars)
-    tip(ctx, 'Metric: a new draw for each bar instead of repeating the first bar.')
-    if vb then gen.vary_bars = vbv; regen(); released = true end
-    ImGui.SameLine(ctx, 0, 10)
-    if solid_button(ctx, 'Reroll##genreroll', 70, 0, true) then
-      gen.seed = gen.seed + 1
+  -- Les cercles, en boutons ; Delete retire le choisi.
+  for i = 1, #G.circles do
+    if i > 1 then ImGui.SameLine(ctx, 0, 4) end
+    if solid_button(ctx, 'Circle ' .. i .. '##gensel' .. i, 0, 0, i == gen_sel) then gen_sel = i end
+    tip(ctx, 'Edit circle ' .. i .. ' (circle 1 is the outer one).')
+  end
+  if #G.circles > 1 then
+    ImGui.SameLine(ctx, 0, 8)
+    if ImGui.SmallButton(ctx, 'Delete##gendel') then
+      table.remove(G.circles, gen_sel)
+      gen_sel = clamp(gen_sel, 1, #G.circles)
+      c = G.circles[gen_sel]
       regen(); released = true
     end
-    tip(ctx, 'Another random draw (Metric with Vary, or Different every bar).')
-    ImGui.EndPopup(ctx)
+    tip(ctx, 'Removes circle ' .. gen_sel .. '.')
   end
+
+  local function int_slider(label, key, lo, hi, fmt, tipt)
+    ImGui.SetNextItemWidth(ctx, w - 70)
+    local ch, v = ImGui.SliderInt(ctx, label .. '##gen' .. key, c[key], lo, hi, fmt)
+    tip(ctx, tipt)
+    if ch then
+      c[key] = v
+      c.pulses = clamp(c.pulses, 0, c.steps)
+      c.rot = clamp(c.rot, 0, math.max(0, c.steps - 1))
+      regen()
+    end
+    if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
+  end
+  int_slider('Pulse', 'pulses', 0, c.steps, '%d', 'How many hits on this circle.')
+  int_slider('Step', 'steps', 1, 64, '%d', 'How many steps on this circle. Circles with different steps make polyrhythms (3 against 4...).')
+  int_slider('Rotation', 'rot', 0, math.max(0, c.steps - 1), '%d', 'Turns the hits of this circle clockwise, step by step.')
+
+  local cc, ci = combo(ctx, '##gencycle', GEN_CYCLES, G.cycle, w)
+  tip(ctx, 'How long one turn of the circles lasts. The circles repeat over the pattern.')
+  if cc then G.cycle = ci; regen(); released = true end
+
+  ImGui.SetNextItemWidth(ctx, w - 70)
+  local lc, lv = ImGui.SliderDouble(ctx, 'Legato##genlegato', G.legato or 0, 0, 1, '%.2f')
+  tip(ctx, '0: every note one grid step long. 1: every note held until the next one.')
+  if lc then G.legato = lv; regen() end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
+
+  ImGui.SetNextItemWidth(ctx, w)
+  if ImGui.BeginCombo(ctx, '##genpresets', 'Euclidean classics...') then
+    for i, pr in ipairs(GEN_PRESETS) do
+      if ImGui.Selectable(ctx, pr.label .. '##genpr' .. i, false) then
+        G.circles = {}
+        for j, t in ipairs(pr.c) do G.circles[j] = { pulses = t[1], steps = t[2], rot = t[3] } end
+        gen_sel = 1
+        regen(); released = true
+      end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  tip(ctx, 'Well-known Euclidean rhythms (Toussaint) and a few layered ones. They replace the circles.')
+
+  -- Les cercles qui ne tombent pas sur la grille : arrondis.
+  if not changed then
+    -- (calcul léger, pour l'avertissement seulement)
+    local steps_qn = PAT_GRIDS[p.grid].qn
+    local cyc = cycle_qn(p)
+    for ci2, c2 in ipairs(G.circles) do
+      local x = cyc / math.max(1, c2.steps) / steps_qn
+      if math.abs(x - math.floor(x + 0.5)) > 1e-6 then rounded[ci2] = true end
+    end
+  end
+  local names = {}
+  for i = 1, #G.circles do if rounded[i] then names[#names + 1] = tostring(i) end end
+  if #names > 0 then
+    ImGui.PushTextWrapPos(ctx, ImGui.GetCursorPosX(ctx) + w)
+    text_coloured(ctx, P.muted, 'Circle ' .. table.concat(names, ', ') .. ': its steps do not fall on the '
+      .. PAT_GRIDS[p.grid].label .. ' grid and are rounded to it. A finer or triplet grid keeps them exact.')
+    ImGui.PopTextWrapPos(ctx)
+  end
+  ImGui.EndGroup(ctx)
+  ImGui.EndPopup(ctx)
   return changed, released
 end
 
