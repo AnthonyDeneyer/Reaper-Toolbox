@@ -1,7 +1,15 @@
 -- @description DM MIDI Performance Editor
 -- @author DM
--- @version 3.5
+-- @version 3.6
 -- @changelog
+--   + Pattern : générateur de rythme -- Metric (densité, syncope, hasard),
+--     Euclidean (rotation), grooves connus (tresillo, claves, bossa,
+--     cinquillo, samba...), Legato, Reroll.
+--   + Pattern : Ctrl+Z / Ctrl+Y défont les éditions du pattern (courbe,
+--     rythme, limites, réglages), Apply et Reset ; historique vide :
+--     l'undo de REAPER.
+--   # Pattern : Delete du dernier pattern sauf un -- "EndDisabled() too
+--     many times".
 --   + Pattern : module Polish -- pas plus de N attaques de la même note de
 --     suite ; au-delà : la note voisine du pool (dans le sens de la courbe,
 --     ou au-dessus / en dessous en alternance), ou la note tenue.
@@ -3041,7 +3049,7 @@ end
 
 -- Une fermeture, pour la même raison que le zoom : seuls pat_tab et
 -- pat_status sortent.
-local pat_tab, pat_status = (function()
+local pat_tab, pat_status, pat_undo = (function()
 
 local PAT_LEFT_W = 230
 local RHYTHM_H = 44
@@ -3742,6 +3750,239 @@ local function library_row(ctx, p, lw)
   return changed
 end
 
+-- LE GÉNÉRATEUR DE RYTHME (designer, 2026-11-16). Il remplit le rythme du
+-- pattern courant, à sa grille et sa longueur, mesure par mesure :
+--  * Metric : les pas les plus forts de la mesure (temps, puis croches,
+--    doubles...) selon Density ; Syncopation préfère les pas faibles ;
+--    Vary mélange un peu de hasard (seed, Reroll) ;
+--  * Euclidean : N coups répartis le plus également possible sur la mesure
+--    (Density = N / pas), Rotate les décale ;
+--  * les rythmes connus, écrits en doubles croches sur 4 temps et posés
+--    sur la grille (tresillo, clave, bossa...).
+-- Legato allonge chaque note vers la suivante.
+local GEN_STYLES = {
+  { key = 'metric', label = 'Metric', tip = 'The strongest steps of the bar first (beats, then 8ths, 16ths...). Syncopation favours the weak steps instead.' },
+  { key = 'euclid', label = 'Euclidean', tip = 'N hits spread as evenly as possible over the bar (Density sets N). Rotate shifts them. Gives most world-music grooves.' },
+  { key = 'x...x...x...x...', label = 'Four on the floor', tip = 'Every beat.' },
+  { key = '..x...x...x...x.', label = 'Offbeats', tip = 'The 8th between the beats.' },
+  { key = 'x..x..x.x..x..x.', label = 'Tresillo', tip = '3-3-2: the Cuban / reggaeton / pop basic.' },
+  { key = 'x..x..x...x.x...', label = 'Son clave 3-2', tip = 'The son clave, 3 side first.' },
+  { key = '..x.x...x..x..x.', label = 'Son clave 2-3', tip = 'The son clave, 2 side first.' },
+  { key = 'x..x...x..x.x...', label = 'Rumba clave', tip = 'Like the son clave, with the third hit pushed late.' },
+  { key = 'x..x..x...x..x..', label = 'Bossa nova', tip = 'The bossa nova clave.' },
+  { key = 'x.xx.xx.x.xx.xx.', label = 'Cinquillo', tip = 'The Cuban cinquillo: long-short-long-short-long.' },
+  { key = 'x.....x.........', label = 'Charleston', tip = 'Beat 1 and the "and" of 2.' },
+  { key = 'x.x.xx.x.xx.x.x.', label = 'Samba', tip = 'A samba / partido-alto feel.' },
+  { key = 'x..x..x..x..x.x.', label = 'Afro 12/8 feel', tip = 'A bell pattern feel squeezed on a straight bar.' },
+}
+
+local gen = { style = 1, density = 0.5, sync = 0.0, vary = 0.2, rotate = 0, legato = 0.0,
+              seed = 1, vary_bars = false }
+
+-- Le poids métrique d'une position dans la mesure (0..1).
+local function metric_weight(qn, bar_qn, beat_qn)
+  local function on(unit) local r = qn / unit; return math.abs(r - math.floor(r + 0.5)) < 1e-6 end
+  if on(bar_qn) then return 1.0 end
+  if on(bar_qn / 2) and bar_qn / 2 >= beat_qn - 1e-6 and on(beat_qn) then return 0.85 end
+  if on(beat_qn) then return 0.7 end
+  if on(beat_qn / 2) then return 0.45 end
+  if on(beat_qn / 4) then return 0.25 end
+  return 0.1
+end
+
+local function generate_rhythm(p)
+  local steps = pattern_steps(p, psnap)
+  local step_qn = PAT_GRIDS[p.grid].qn
+  local bar_qn = psnap and psnap.bar_qn or 4
+  local beat_qn = (psnap and psnap.denom) and 4 / psnap.denom or 1
+  local style = GEN_STYLES[gen.style] or GEN_STYLES[1]
+  -- Pas par mesure ; sous une mesure par pas (grille 1/1...), tout le pattern.
+  local per_bar = math.floor(bar_qn / step_qn + 1e-6)
+  if per_bar < 1 then per_bar = steps end
+  local on = {}
+
+  local function bar_hits(bar)
+    local hits = {}
+    local seed = gen.seed + (gen.vary_bars and bar * 101 or 0)
+    if style.key == 'metric' then
+      local scored = {}
+      for i = 0, per_bar - 1 do
+        local w = metric_weight(i * step_qn, bar_qn, beat_qn)
+        local score = w * (1 - gen.sync) + (1 - w) * gen.sync + rnd(seed, i) * gen.vary * 0.5
+        scored[#scored + 1] = { i = i, score = score }
+      end
+      table.sort(scored, function(a, b) return a.score > b.score end)
+      local k = math.floor(gen.density * per_bar + 0.5)
+      for j = 1, math.min(k, #scored) do hits[scored[j].i] = true end
+    elseif style.key == 'euclid' then
+      local k = math.floor(gen.density * per_bar + 0.5)
+      if k > 0 then
+        for i = 0, per_bar - 1 do
+          local j = (i - gen.rotate) % per_bar
+          if (j * k) % per_bar < k then hits[i] = true end
+        end
+      end
+    else
+      -- Un rythme connu : ses doubles croches, posées sur la grille, en
+      -- boucle de 4 temps ; Rotate le décale d'un pas de grille.
+      local src = style.key
+      local cycle = 4
+      for j = 1, #src do
+        if src:sub(j, j) == 'x' then
+          local base = (j - 1) * 0.25
+          local q = base
+          while q < bar_qn - 1e-6 do
+            local i = math.floor(q / step_qn + 0.5)
+            if i < per_bar then hits[(i + gen.rotate) % per_bar] = true end
+            q = q + cycle
+          end
+        end
+      end
+    end
+    return hits
+  end
+
+  local bar = 0
+  local first = bar_hits(0)
+  for b0 = 0, steps - 1, per_bar do
+    local hits = gen.vary_bars and bar_hits(bar) or first
+    for i in pairs(hits) do
+      if b0 + i < steps then on[b0 + i] = true end
+    end
+    bar = bar + 1
+  end
+
+  local list = {}
+  for s = 0, steps - 1 do if on[s] then list[#list + 1] = s end end
+  local rhythm = {}
+  for k, s in ipairs(list) do
+    local gap = (list[k + 1] or steps) - s
+    rhythm[#rhythm + 1] = { step = s, len = clamp(math.floor(gap * gen.legato + 0.5), 1, gap) }
+  end
+  p.rhythm = rhythm
+end
+
+-- Le bouton et sa fenêtre : chaque réglage régénère en direct.
+local function generator_button(ctx, p)
+  local changed, released = false, false
+  if solid_button(ctx, 'Generate rhythm##patgen', 0, 0) then ImGui.OpenPopup(ctx, 'pat_gen') end
+  tip(ctx, 'Fills the rhythm of pattern ' .. p.name .. ' automatically: metric, euclidean, or a well-known groove (clave, tresillo, bossa...). Every setting updates it live.')
+  if ImGui.BeginPopup(ctx, 'pat_gen') then
+    local function regen() generate_rhythm(p); changed = true end
+    local sc, si = combo(ctx, '##genstyle', GEN_STYLES, gen.style, 220)
+    if sc then gen.style = si; regen(); released = true end
+    tip(ctx, 'The kind of rhythm.')
+    local style = GEN_STYLES[gen.style]
+    local is_metric, is_euclid = style.key == 'metric', style.key == 'euclid'
+
+    local function slider(label, key, lo, hi, fmt, enabled, tipt)
+      if not enabled then ImGui.BeginDisabled(ctx) end
+      ImGui.SetNextItemWidth(ctx, 220)
+      local c, v = ImGui.SliderDouble(ctx, label, gen[key], lo, hi, fmt)
+      tip(ctx, tipt)
+      if c then gen[key] = v; regen() end
+      if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
+      if not enabled then ImGui.EndDisabled(ctx) end
+    end
+    slider('Density', 'density', 0, 1, '%.2f', is_metric or is_euclid,
+           'How many steps of each bar are played (0 to all).')
+    slider('Syncopation', 'sync', 0, 1, '%.2f', is_metric,
+           'Metric only: 0 plays the strong steps (beats), 1 the weak ones (off-beats, in-between 16ths).')
+    slider('Vary', 'vary', 0, 1, '%.2f', is_metric,
+           'Metric only: a bit of chance in which steps are chosen (Reroll for another draw).')
+    if is_metric then ImGui.BeginDisabled(ctx) end
+    ImGui.SetNextItemWidth(ctx, 220)
+    local rc, rv = ImGui.SliderInt(ctx, 'Rotate', gen.rotate, 0, 15, '%d steps')
+    tip(ctx, 'Shifts the hits later by grid steps (Euclidean and well-known grooves).')
+    if rc then gen.rotate = rv; regen() end
+    if ImGui.IsItemDeactivatedAfterEdit(ctx) then released = true end
+    if is_metric then ImGui.EndDisabled(ctx) end
+    slider('Legato', 'legato', 0, 1, '%.2f', true,
+           '0: every note one step long. 1: every note held until the next one.')
+
+    local vb, vbv = ImGui.Checkbox(ctx, 'Different every bar', gen.vary_bars)
+    tip(ctx, 'Metric: a new draw for each bar instead of repeating the first bar.')
+    if vb then gen.vary_bars = vbv; regen(); released = true end
+    ImGui.SameLine(ctx, 0, 10)
+    if solid_button(ctx, 'Reroll##genreroll', 70, 0, true) then
+      gen.seed = gen.seed + 1
+      regen(); released = true
+    end
+    tip(ctx, 'Another random draw (Metric with Vary, or Different every bar).')
+    ImGui.EndPopup(ctx)
+  end
+  return changed, released
+end
+
+-- L'HISTORIQUE du Pattern : la courbe, le rythme, les limites et les
+-- réglages ne sont pas dans le MIDI, donc pas dans l'undo de REAPER. Un
+-- état est empilé à chaque fin d'édition (relâchement) ; Ctrl+Z / Ctrl+Y
+-- dans l'onglet les parcourent, et réappliquent si le pattern l'est.
+local hist = { undo = {}, redo = {}, last = nil }
+local HIST_MAX = 200
+
+local function pat_state()
+  return table.concat({ patterns_to_text(pat.patterns), pat.current, pat.sequence or '', pat.leftover,
+                        pat.harmony, pat.rep_mode, pat.rep_max, pat.restack and 1 or 0,
+                        pat.restack_local and 1 or 0, pat.restack_unit }, '\1')
+end
+
+local function pat_restore(s)
+  local f = {}
+  for field in (s .. '\1'):gmatch('([^\1]*)\1') do f[#f + 1] = field end
+  pat.patterns = patterns_from_text(f[1])
+  pat.current = clamp(math.floor(tonumber(f[2]) or 1), 1, #pat.patterns)
+  pat.sequence, pat.leftover = f[3] or '', f[4] or pat.leftover
+  pat.harmony = clamp(math.floor(tonumber(f[5]) or 1), 1, #PAT_HARMONY)
+  pat.rep_mode, pat.rep_max = f[6] or 'keep', clamp(math.floor(tonumber(f[7]) or 2), 1, 8)
+  pat.restack, pat.restack_local, pat.restack_unit = f[8] == '1', f[9] == '1', f[10] or 'beat'
+end
+
+-- À la fin d'une édition : l'état d'avant part dans l'historique.
+local function hist_mark()
+  local now = pat_state()
+  if hist.last and now ~= hist.last then
+    hist.undo[#hist.undo + 1] = hist.last
+    if #hist.undo > HIST_MAX then table.remove(hist.undo, 1) end
+    hist.redo = {}
+  end
+  hist.last = now
+end
+
+-- Apply et Reset sont aussi des pas de l'historique (des marques, pas des
+-- états) : Ctrl+Z juste après Apply remet les notes d'origine.
+local MARK_APPLY, MARK_RESET = '\2apply', '\2reset'
+local function hist_action(mark)
+  hist_mark()
+  hist.undo[#hist.undo + 1] = mark
+  hist.redo = {}
+end
+
+-- Ctrl+Z (redo = false) / Ctrl+Y ; false si l'historique est vide.
+local function pat_undo(redo)
+  local from, to = redo and hist.redo or hist.undo, redo and hist.undo or hist.redo
+  if #from == 0 then return false end
+  local s = table.remove(from)
+  if s == MARK_APPLY or s == MARK_RESET then
+    to[#to + 1] = s
+    if psnap and #psnap.notes > 0 then
+      -- Défaire Apply = Reset ; défaire Reset = Apply ; refaire, l'inverse.
+      local apply = (s == MARK_APPLY) == redo
+      pat_apply(not apply)
+      commit_undo(psnap.take, apply and 'Apply note pattern' or 'Reset note pattern')
+    end
+    return true
+  end
+  to[#to + 1] = hist.last or pat_state()
+  pat_restore(s)
+  hist.last = s
+  if psnap and #psnap.notes > 0 and pat.applied then
+    pat_apply()
+    commit_undo(psnap.take, redo and 'Redo note pattern edit' or 'Undo note pattern edit')
+  end
+  return true
+end
+
 local PAT_HINT ='Curve: drag (Shift straight · Ctrl flat · Alt move · Double-click flat)  ·  Rhythm: drag to paint, Alt+drag one long note, right-drag to erase'
 
 local function pat_tab(ctx, avail_w, avail_h)
@@ -3767,6 +4008,7 @@ local function pat_tab(ctx, avail_w, avail_h)
     np.bars, np.grid, np.range = p.bars, p.grid, p.range
     pat.patterns[#pat.patterns + 1] = np
     pat.current = #pat.patterns
+    any_r = true
   end
   tip(ctx, 'A new empty pattern (same length, grid and range as the current one). Add its letter to the sequence to play it.')
 
@@ -3774,6 +4016,7 @@ local function pat_tab(ctx, avail_w, avail_h)
   if solid_button(ctx, 'Duplicate##pat', bw3, 0) and #pat.patterns < 26 then
     pat.patterns[#pat.patterns + 1] = copy_pattern(p, next_pattern_name())
     pat.current = #pat.patterns
+    any_r = true
   end
   tip(ctx, 'A copy of the current pattern, under a new letter.')
   ImGui.SameLine(ctx, 0, 4)
@@ -3784,14 +4027,16 @@ local function pat_tab(ctx, avail_w, avail_h)
   end
   tip(ctx, 'Empties the rhythm, flattens the curve and resets the limits of the current pattern.')
   ImGui.SameLine(ctx, 0, 4)
-  if #pat.patterns <= 1 then ImGui.BeginDisabled(ctx) end
-  if solid_button(ctx, 'Delete##pat', lw - 2 * bw3 - 8, 0) and #pat.patterns > 1 then
+  -- L'état grisé est lu UNE fois : supprimer change le compte entre les deux.
+  local last_one = #pat.patterns <= 1
+  if last_one then ImGui.BeginDisabled(ctx) end
+  if solid_button(ctx, 'Delete##pat', lw - 2 * bw3 - 8, 0) and not last_one then
     table.remove(pat.patterns, pat.current)
     pat.current = clamp(pat.current, 1, #pat.patterns)
     p = pat.patterns[pat.current]
     any_c, any_r = true, true
   end
-  if #pat.patterns <= 1 then ImGui.EndDisabled(ctx) end
+  if last_one then ImGui.EndDisabled(ctx) end
   tip(ctx, 'Deletes the current pattern.')
   if library_row(ctx, p, lw) then any_c, any_r = true, true end
 
@@ -3924,12 +4169,14 @@ local function pat_tab(ctx, avail_w, avail_h)
   ImGui.Dummy(ctx, 0, 4)
   if not enabled then ImGui.BeginDisabled(ctx) end
   if solid_button(ctx, (pat.applied and 'Applied' or 'Apply') .. '##patapply', lw, 0, true) and enabled then
+    if not pat.applied then hist_action(MARK_APPLY) end
     pat_apply()
     commit_undo(psnap.take, 'Apply note pattern')
   end
   tip(ctx, 'Plays the patterns on the selected notes, window by window: the curve moves on each window\'s own notes. Once applied, every edit updates the notes live.')
   local half = math.floor((lw - 4) / 2)
   if solid_button(ctx, 'Reset##pat', half, 0) and enabled and pat.applied then
+    hist_action(MARK_RESET)
     pat_apply(true)
     commit_undo(psnap.take, 'Reset note pattern')
   end
@@ -3951,6 +4198,9 @@ local function pat_tab(ctx, avail_w, avail_h)
   any_c, any_r = any_c or c, any_r or r
   c, r = rhythm_lane(ctx, p, right_w, RHYTHM_H)
   any_c, any_r = any_c or c, any_r or r
+  c, r = generator_button(ctx, p)
+  any_c, any_r = any_c or c, any_r or r
+  ImGui.SameLine(ctx, 0, SPACING)
   ImGui.AlignTextToFramePadding(ctx)
   text_coloured(ctx, P.faint, pat_edit == 'limits'
     and 'Near a limit: draw it (Shift straight, Ctrl flat, Alt move)  ·  Between: move both  ·  Double-click: reset'
@@ -3960,9 +4210,11 @@ local function pat_tab(ctx, avail_w, avail_h)
   -- En direct une fois appliqué ; un point d'undo au relâchement.
   if any_c and enabled and pat.applied then pat_apply() end
   if any_r and enabled and pat.applied then commit_undo(psnap.take, 'Edit note pattern') end
+  -- L'historique du pattern : au relâchement, et au premier passage.
+  if any_r or not hist.last then hist_mark() end
 end
 
-return pat_tab, pat_status
+return pat_tab, pat_status, pat_undo
 end)()
 
 local TABS = {
@@ -4007,11 +4259,18 @@ local function undo_shortcuts(ctx)
   if not ImGui.IsWindowFocused(ctx, focus) or ImGui.IsAnyItemActive(ctx) then return end
   local mods = ImGui.GetKeyMods(ctx)
   if mods & ImGui.Mod_Ctrl == 0 then return end
+  -- Dans l'onglet Pattern, d'abord l'historique du pattern (courbe,
+  -- rythme...) ; vide : l'undo de REAPER.
+  local in_pat = ui.tab == 'pat'
+  local redo = nil
   if ImGui.IsKeyPressed(ctx, ImGui.Key_Z, false) then
-    if mods & ImGui.Mod_Shift ~= 0 then reaper.Undo_DoRedo2(0) else reaper.Undo_DoUndo2(0) end
+    redo = mods & ImGui.Mod_Shift ~= 0
   elseif ImGui.IsKeyPressed(ctx, ImGui.Key_Y, false) then
-    reaper.Undo_DoRedo2(0)
+    redo = true
   end
+  if redo == nil then return end
+  if in_pat and pat_undo(redo) then return end
+  if redo then reaper.Undo_DoRedo2(0) else reaper.Undo_DoUndo2(0) end
 end
 
 local function loop()
