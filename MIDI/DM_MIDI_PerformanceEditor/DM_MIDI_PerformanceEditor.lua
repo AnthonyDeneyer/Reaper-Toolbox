@@ -3985,8 +3985,8 @@ local function circles_view(ctx, p)
   return changed
 end
 
--- Le bouton et sa fenêtre : les cercles à gauche, les réglages du cercle
--- choisi à droite ; chaque réglage régénère le rythme en direct.
+-- Le bouton et sa fenêtre : les cercles en haut, les réglages du cercle
+-- choisi en dessous ; chaque réglage régénère le rythme en direct.
 local function generator_button(ctx, p)
   local changed, released = false, false
   if solid_button(ctx, 'Generate rhythm##patgen', 0, 0, gen_open) then
@@ -3994,7 +3994,7 @@ local function generator_button(ctx, p)
     if gen_open then
       -- À côté de la souris à la première ouverture ; ensuite, où on l'a laissée.
       local mx, my = ImGui.GetMousePos(ctx)
-      ImGui.SetNextWindowPos(ctx, mx + 20, my - CIRCLE_SIZE - 80, sym('Cond_FirstUseEver') or 0)
+      ImGui.SetNextWindowPos(ctx, mx + 20, my - CIRCLE_SIZE - 160, sym('Cond_FirstUseEver') or 0)
     end
   end
   tip(ctx, 'Opens the rhythm generator in its own window: up to 4 Euclidean circles (Pulse, Step, Rotation), merged together, as in Tessera. It edits the current pattern.')
@@ -4013,9 +4013,9 @@ local function generator_button(ctx, p)
   local function regen() rounded = generate_rhythm(p); changed = true end
 
   if circles_view(ctx, p) then regen(); released = true end
-  ImGui.SameLine(ctx, 0, 12)
+  ImGui.Dummy(ctx, 0, 4)
   ImGui.BeginGroup(ctx)
-  local w = 230
+  local w = CIRCLE_SIZE
   local c = G.circles[gen_sel]
 
   -- Les cercles, en boutons ; Delete retire le choisi.
