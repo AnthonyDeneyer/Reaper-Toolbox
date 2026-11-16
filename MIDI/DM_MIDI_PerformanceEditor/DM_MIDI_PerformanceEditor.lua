@@ -7,6 +7,9 @@
 --     cycle (temps, mesure, 2 / 4 mesures, pattern) ; polyrythmes ;
 --     classiques euclidiens (Toussaint) ; Legato. Gardé dans le pattern.
 --     Dans une fenêtre volante (Generate rhythm l'ouvre / la ferme).
+--     La grille du pattern suit les cercles (un pas de grille = un pas de
+--     cercle ; plusieurs cercles : cycle / PPCM des steps) ; grilles créées
+--     au besoin (1/5, 1/7...).
 --   + Pattern : Ctrl+Z / Ctrl+Y défont les éditions du pattern (courbe,
 --     rythme, limites, réglages), Apply et Reset ; historique vide :
 --     l'undo de REAPER.
@@ -1071,6 +1074,21 @@ local PAT_GRIDS = {
   { label = '1/16 .', qn = 0.375 },
 }
 
+local STD_GRIDS = #PAT_GRIDS   -- au-delà : grilles créées pour un cercle (1/5, 1/7...)
+
+-- L'index de la grille de `qn` noires ; une grille qui n'existe pas encore
+-- est ajoutée (nommée en fraction de ronde : 4/7 de noire -> "1/7").
+local function grid_for_qn(qn)
+  for i, g in ipairs(PAT_GRIDS) do
+    if math.abs(g.qn - qn) < 1e-7 then return i end
+  end
+  local n = 4 / qn
+  local label = math.abs(n - math.floor(n + 0.5)) < 1e-6 and ('1/' .. math.floor(n + 0.5))
+                or string.format('%.3g qn', qn)
+  PAT_GRIDS[#PAT_GRIDS + 1] = { label = label, qn = qn, custom = true }
+  return #PAT_GRIDS
+end
+
 -- LE POOL est local (designer, 2026-11-16) : les notes sélectionnées qui
 -- sonnent dans la mesure (ou le bloc de mesures) de chaque pas du rythme.
 -- La courbe est mise à l'échelle de CE pool -- bas = sa note la plus grave,
@@ -1161,7 +1179,9 @@ local function patterns_to_text(pats)
     out[#out + 1] = table.concat({ p.name, p.bars, p.grid, p.range, table.concat(rh, ';'), pts_to_text(p.motion),
                                    pts_to_text(R.floor), pts_to_text(R.ceil), R.op,
                                    table.concat(gc, ';'), g and g.cycle or '',
-                                   g and string.format('%.3f', g.legato or 0) or '' }, '|')
+                                   g and string.format('%.3f', g.legato or 0) or '',
+                                   -- La grille en noires : relit aussi une grille créée (1/7...).
+                                   string.format('%.10f', PAT_GRIDS[p.grid].qn) }, '|')
   end
   return table.concat(out, '#')
 end
@@ -1174,7 +1194,9 @@ local function patterns_from_text(s)
     if f[1] and f[1] ~= '' then
       local p = new_pattern(f[1])
       p.bars = clamp(math.floor(tonumber(f[2]) or 1), 0, 8)   -- 0 : toute la sélection
-      p.grid = clamp(math.floor(tonumber(f[3]) or 2), 1, #PAT_GRIDS)
+      p.grid = clamp(math.floor(tonumber(f[3]) or 2), 1, STD_GRIDS)
+      local gq = tonumber(f[13])
+      if gq and gq > 1e-4 then p.grid = grid_for_qn(gq) end
       for st, ln in (f[5] or ''):gmatch('(%d+),(%d+)') do
         p.rhythm[#p.rhythm + 1] = { step = tonumber(st), len = math.max(1, tonumber(ln)) }
       end
@@ -1669,7 +1691,8 @@ end
 -- Le Polish, groupé dans une table (limite des 200 locals du chunk).
 local PAT_POLISH = { modes = PAT_REPEATS, plan = plan_window, apply = polish_hits,
                      default_limits = pat_default_limits, limit_v = limit_v,
-                     stack = stack_for, units = RESTACK_UNITS }
+                     stack = stack_for, units = RESTACK_UNITS,
+                     grid_for_qn = grid_for_qn, std_grids = STD_GRIDS }
 
 return PAT_GRIDS, PAT_LEFTOVER, PAT_HARMONY, new_pattern, patterns_to_text, patterns_from_text,
        pattern_steps, capture_pat, window_end, window_harmony, ladder_at, learn_pattern,
@@ -3833,15 +3856,37 @@ local function cycle_qn(p)
   local cy = GEN_CYCLES[p.gen.cycle] or GEN_CYCLES[2]
   local bar_qn = psnap and psnap.bar_qn or 4
   local beat_qn = (psnap and psnap.denom) and 4 / psnap.denom or 1
-  if cy.whole then return pattern_steps(p, psnap) * PAT_GRIDS[p.grid].qn end
+  if cy.whole then
+    -- La longueur du pattern, indépendante de la grille (qui va s'adapter).
+    if p.bars == 0 and psnap and psnap.qn0 then return psnap.qn_end - psnap.qn0 end
+    return math.max(1, p.bars) * bar_qn
+  end
   if cy.beats then return cy.beats * beat_qn end
   return cy.bars * bar_qn
 end
 
 -- Le rythme de p, depuis ses cercles. Retourne les cercles qui ne tombent
 -- pas juste sur la grille (arrondis), pour le dire.
+-- LA GRILLE SUIT LES CERCLES (designer, 2026-11-16) : un pas de grille =
+-- un pas de cercle. Avec plusieurs cercles, la grille où tombent tous
+-- leurs pas : cycle / PPCM(steps) (3 et 4 pas sur une mesure -> 12 ->
+-- 1/8 T). Une grille du menu si elle est égale, sinon elle est créée (1/5,
+-- 1/7...). Trop fine (sous 1/128) : on garde la grille et on arrondit.
+local function fit_grid(p)
+  local function gcd(a, b) while b ~= 0 do a, b = b, a % b end return a end
+  local L = 1
+  for _, c in ipairs(p.gen.circles) do
+    local n = clamp(math.floor(c.steps), 1, 64)
+    if c.pulses > 0 then L = L // gcd(L, n) * n end
+  end
+  local exact = cycle_qn(p) / L
+  if exact < 1 / 32 - 1e-9 then return end
+  p.grid = PAT_POLISH.grid_for_qn(exact)
+end
+
 local function generate_rhythm(p)
   p.gen = p.gen or default_gen()
+  fit_grid(p)
   local steps = pattern_steps(p, psnap)
   local step_qn = PAT_GRIDS[p.grid].qn
   local total = steps * step_qn
@@ -4203,11 +4248,14 @@ local function pat_tab(ctx, avail_w, avail_h)
 
   -- Le menu, rangé : droites, triolets, pointées (PAT_GRIDS garde ses index).
   local GRID_ORDER = { 7, 8, 1, 2, 3, 4, 9, 10, 5, 6, 11, 12, 13, 14 }
+  -- Puis les grilles créées pour les cercles (1/5, 1/7...).
+  for i = PAT_POLISH.std_grids + 1, #PAT_GRIDS do GRID_ORDER[#GRID_ORDER + 1] = i end
   local grid_items, shown = {}, 1
   for i, gi in ipairs(GRID_ORDER) do
     local g = PAT_GRIDS[gi]
     grid_items[i] = { label = 'Grid: ' .. g.label,
-                      tip = 'One rhythm step = ' .. g.label .. (g.label:find('T') and ' (triplet)' or (g.label:find('%.') and ' (dotted)' or '')) .. ' note.' }
+                      tip = g.custom and ('One rhythm step = ' .. g.label .. ' (made by the rhythm generator to fit its circles).')
+                            or ('One rhythm step = ' .. g.label .. (g.label:find('T') and ' (triplet)' or (g.label:find('%.') and ' (dotted)' or '')) .. ' note.') }
     if gi == p.grid then shown = i end
   end
   local gc, gpick = combo(ctx, '##grid', grid_items, shown, lw)
