@@ -73,7 +73,7 @@ end
 -- Tooltips (shown after a long hover on a label / field)
 ---------------------------------------------------------------------------------------------------
 local TIPS = {
-  projections = "Categories (projections) of the current preset.\n\nClick = load its values in the panel on the right (and fill Custom Search if the category has 'Name match' terms).\nRight-click = add, duplicate, rename, move or delete a category.",
+  projections = "Categories (projections) of the current preset.\n\nClick = load its values in the panel on the right (and fill Custom Search if the category has 'Name match' terms).\nDouble-click = also select every item of the project matching its 'Name match' (replaces the selection).\nRight-click = add, duplicate, rename, move or delete a category.",
   preset = "Spec preset. Each preset has its own list of categories and values (e.g. one preset per project or per client spec).\n\nNew = empty preset, Copy = duplicate the current one, Rename, Delete.\nEverything is saved in DM_DialogueLeveler_Specs.toml next to the script (human editable).",
   peak_type = "How the peak is measured.\n\n- Sample Peak: highest sample value (dBFS).\n- True Peak: real peak between samples, 4x oversampled as per ITU-R BS.1770 (dBTP). This is what most delivery specs ask for (e.g. -6 dBTP).",
   peak = "Peak limit of the category.\n\n- Level Peaks: the file is brought to this peak value.\n- Level Loudness: used as a ceiling when 'Loudness keeps Peak spec' is ticked (Global settings). Passages going over get an envelope dip (Envelope / Both modes) or limit the gain (Item mode).\n- QC: above it = PEAK OVER.",
@@ -629,12 +629,14 @@ local function name_matches(name, query)
   return true
 end
 
-local function filter_takes()
+-- whole_project = true: the selection is replaced by every matching item of the project
+local function filter_takes(whole_project)
   local q = S.search or ""
   if q:match("^%s*$") then S.status = "Custom Search is empty: nothing filtered."; return end
-  local total, kept = reaper.CountSelectedMediaItems(0), 0
   reaper.Undo_BeginBlock()
   reaper.PreventUIRefresh(1)
+  if whole_project then reaper.Main_OnCommand(40289, 0) end -- unselect all items
+  local total, kept = reaper.CountSelectedMediaItems(0), 0
   if total > 0 then
     -- narrow the current selection
     for i = total - 1, 0, -1 do
@@ -654,7 +656,8 @@ local function filter_takes()
         reaper.SetMediaItemSelected(item, true); kept = kept + 1
       end
     end
-    S.status = string.format("Filter '%s': nothing was selected, %d / %d items of the project selected.", q, kept, total)
+    S.status = string.format(whole_project and "'%s': %d / %d items of the project selected."
+      or "Filter '%s': nothing was selected, %d / %d items of the project selected.", q, kept, total)
   end
   reaper.PreventUIRefresh(-1)
   reaper.UpdateArrange()
@@ -1819,7 +1822,17 @@ local function draw_projection_list(w, h)
   local list = cur_set().projections
   local move
   for i, pn in ipairs(list) do
-    if ImGui.Selectable(ctx, pn .. "##p" .. i, S.proj == pn) then select_projection(pn) end
+    if ImGui.Selectable(ctx, pn .. "##p" .. i, S.proj == pn, ImGui.SelectableFlags_AllowDoubleClick) then
+      select_projection(pn)
+      -- double-click: select every item of the project that matches the category
+      if ImGui.IsMouseDoubleClicked(ctx, ImGui.MouseButton_Left) then
+        if cur_params().match:match("%S") then
+          filter_takes(true)
+        else
+          S.status = "'" .. pn .. "' has no Name match terms: nothing to select."
+        end
+      end
+    end
     long_tip("projections")
     if ImGui.BeginPopupContextItem(ctx) then
       S.edit_target = pn
