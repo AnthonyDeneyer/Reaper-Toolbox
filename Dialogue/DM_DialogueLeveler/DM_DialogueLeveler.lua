@@ -2091,7 +2091,7 @@ local function step_job()
               gain = plan.item_db, dips = plan.dips, postP = plan.postP, postL = plan.postL,
               clamped = plan.clamped, is_long = plan.is_long, padded = plan.padded,
               len = A.len, target = plan.target, limit = plan.limit, mtype = plan.mtype, smooth_n = plan.smooth_n,
-              cat = cat and cat.name, tie = cat and cat.tie, peak_spec = prm.peak, peak_type = prm.peak_type,
+              cat = cat and cat.name, tie = cat and cat.tie, peak_spec = prm.peak, peak_type = prm.peak_type, cprm = prm,
             }
             J.rows[#J.rows + 1] = plan.row
           end
@@ -2842,9 +2842,9 @@ local function draw_results()
     end
     if R.kind == "level" then
       if R.auto then
-        R.cols = { "Take", "Category", "Pre Peak", "Pre Loud", "Item dB", "Dips", "Post Peak", "Post Loud", "Metric" }
+        R.cols = { "Take", "Category", "Pre Peak", "Pre Loud", "Item dB", "Dips", "Post Peak", "Post Loud", "Metric", "Status" }
       else
-        R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric" }
+        R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric", "Status" }
       end
     elseif R.sub == "full" then
       R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "Loud vs target", "Status" }
@@ -2879,6 +2879,19 @@ local function draw_results()
             pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.", prm.peak, pinfo.unit) or nil)
           add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
           add(metric_txt(r))
+          -- status from the final values (through the master when measured there), like Analyze
+          local qp = r.cprm or prm
+          local q = { peak = r.postP, loud = r.postL, len = r.len, prm = qp }
+          local st, scol = row_status(q, qp)
+          local stip
+          if st == "PEAK OVER" then
+            stip = string.format("Peak %.1f is over the spec %.1f.", r.postP, qp.peak)
+          elseif st == "LOUD" or st == "QUIET" then
+            stip = string.format("Loudness %.1f is outside the accepted range %.1f to %.1f (target %.1f %+.1f / %+.1f).",
+              r.postL, q.target + qp.lo, q.target + qp.hi, q.target, qp.lo, qp.hi)
+          end
+          if not r.dry then stip = (stip and stip .. "\n\n" or "") .. "Estimated by the tool (item level). Run Analyze to check." end
+          add(st, scol, stip)
         end
       elseif r.skip then
         add(r.skip, GREY)
