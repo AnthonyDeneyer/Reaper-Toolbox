@@ -117,6 +117,7 @@ local TIPS = {
   cancel = "Stops the running analysis / leveling. Nothing is changed.",
   level_peak = "Levels the selected items so their peak (Sample or True Peak, per category) sits at the 'Peak' value. Loudness is not targeted.",
   level_loud = "Levels the selected items to the category's loudness target (and the 'Long' target for long files), with the chosen Mode. One undo point for the whole batch.\n\nWith 'Loudness keeps Peak spec' ticked (Global settings, default) the Peak spec is respected at the same time: '+ TP' / '+ Peak' in the button name.",
+  auto = "Levels every item with the category that matches its file name (Name match terms of the current preset), in one pass and one undo point.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- A name matching several categories uses the most specific one (most terms); equal ties are shown in orange.\n- Items matching no category are not touched and listed in the results.\n- Uses the current Mode, each category's own loudness / peak / envelope / ride / smoothing settings, and 'Re-level Items'.",
   reset = "Puts the selected items back to their original state: item volume 0 dB and take volume envelope removed (not just emptied). The take volume, take FX and fades are not touched.\n\nOne undo point (Ctrl+Z to get the leveling back).",
 }
 
@@ -1435,7 +1436,7 @@ local function apply_plans(plans, kind, mode, set_name, proj)
         end
       end
       reaper.GetSetMediaItemInfo_String(item, "P_EXT:" .. EXT,
-        string.format("%s|%s|%s|%s", set_name, proj, kind, MODES[mode]), true)
+        string.format("%s|%s|%s|%s", set_name, p.cat or proj, kind, MODES[mode]), true)
       reaper.UpdateItemInProject(item)
     end
   end
@@ -1508,23 +1509,87 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Background jobs (analysis runs over several defer cycles so the UI stays responsive / cancellable)
 ---------------------------------------------------------------------------------------------------
+-- Auto: category of an item from its name. The most specific matching category wins
+-- (most search terms, then longest); tie = two different categories equally specific.
+local function match_score(q)
+  local n, len = 0, 0
+  for term in q:gmatch("%S+") do
+    if term:sub(1, 1) ~= "-" then n = n + 1 end
+    len = len + #term
+  end
+  return n * 1000 + len
+end
+
+local function assign_category(set, name)
+  local best, best_s, tie = nil, -1, false
+  for _, pn in ipairs(set.projections) do
+    local q = set.params[pn].match
+    if q:match("%S") and name_matches(name, q) then
+      local s = match_score(q)
+      if s > best_s then best, best_s, tie = pn, s, false
+      elseif s == best_s then tie = true end
+    end
+  end
+  return best, tie
+end
+
+local function all_audio_items()
+  local list = {}
+  for i = 0, reaper.CountMediaItems(0) - 1 do
+    local item = reaper.GetMediaItem(0, i)
+    local take = reaper.GetActiveTake(item)
+    if take and not reaper.TakeIsMIDI(take) then list[#list + 1] = item end
+  end
+  return list
+end
+
+-- kind: "level" (sub = "peak" | "loud"), "analyze" (sub = "max" | "full"), "auto" (level loudness, category per item)
 local function start_job(kind, sub)
   if S.job then return end
   local items = get_selected_audio_items()
-  if #items == 0 then S.status = "No audio item selected."; return end
+  local scope = "selected"
+  if #items == 0 then
+    if kind ~= "auto" then S.status = "No audio item selected."; return end
+    items, scope = all_audio_items(), "project"
+    if #items == 0 then S.status = "No audio item in the project."; return end
+  end
   local skipped = 0
-  if kind == "level" and not S.relevel then
+  if (kind == "level" or kind == "auto") and not S.relevel then
     local keep = {}
     for _, it in ipairs(items) do if is_leveled(it) then skipped = skipped + 1 else keep[#keep + 1] = it end end
     items = keep
     if #items == 0 then S.status = string.format("All %d items are already leveled (tick 'Re-level Items').", skipped); return end
   end
-  S.job = {
+  local J = {
     kind = kind, sub = sub, items = items, i = 1, t_start = reaper.time_precise(),
     prm = deep_copy(cur_params()), oth = deep_copy(S.specs.other), mode = S.mode,
     set_name = S.set_name, proj = S.proj,
-    rows = {}, plans = {}, skipped = skipped, silent = 0,
+    rows = {}, plans = {}, skipped = skipped, silent = 0, scope = scope,
   }
+  if kind == "auto" then
+    J.sub = "loud"
+    J.cats, J.ties, J.unassigned = {}, 0, 0
+    J.set = deep_copy(cur_set())
+    local keep = {}
+    for _, it in ipairs(items) do
+      local name = take_name(reaper.GetActiveTake(it))
+      local cat, tie = assign_category(J.set, name)
+      if cat then
+        keep[#keep + 1] = it
+        J.cats[#keep] = { name = cat, tie = tie }
+        if tie then J.ties = J.ties + 1 end
+      else
+        J.unassigned = J.unassigned + 1
+        J.rows[#J.rows + 1] = { item = it, name = name, skip = "no category matches this name" }
+      end
+    end
+    J.items = keep
+    if #keep == 0 then
+      S.status = string.format("Auto: none of the %d items matches a category of '%s' (check the Name match terms).", #items, S.set_name)
+      return
+    end
+  end
+  S.job = J
   S.status = ""
 end
 
@@ -1533,13 +1598,26 @@ local function finish_job(cancelled)
   S.job = nil
   local dt = reaper.time_precise() - J.t_start
   S.results_id = S.results_id + 1
-  local res = { kind = J.kind, sub = J.sub, rows = J.rows, prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id }
+  local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.kind == "auto", sub = J.sub, rows = J.rows,
+                prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id }
   if cancelled then
     S.status = string.format("Cancelled after %d / %d items. Nothing was changed.", J.i - 1, #J.items)
-    if J.kind ~= "level" then S.results = res end
+    if J.kind == "analyze" then S.results = res end
     return
   end
-  if J.kind == "level" then
+  if J.kind == "auto" then
+    if #J.plans > 0 then apply_plans(J.plans, "loud", J.mode, J.set_name, "auto categories") end
+    local per = {}
+    for _, p in ipairs(J.plans) do per[p.cat] = (per[p.cat] or 0) + 1 end
+    local nc = 0
+    for _ in pairs(per) do nc = nc + 1 end
+    S.status = string.format("Auto (%s, %s): leveled %d items in %d categories in %.1f s.%s%s%s%s",
+      J.set_name, J.scope == "project" and "whole project" or "selection", #J.plans, nc, dt,
+      J.unassigned > 0 and string.format(" %d without category (not touched).", J.unassigned) or "",
+      J.ties > 0 and string.format(" %d matched 2 categories equally (check them).", J.ties) or "",
+      J.skipped > 0 and string.format(" %d already leveled (skipped).", J.skipped) or "",
+      J.silent > 0 and string.format(" %d silent (skipped).", J.silent) or "")
+  elseif J.kind == "level" then
     if #J.plans > 0 then apply_plans(J.plans, J.sub, J.mode, J.set_name, J.proj) end
     S.status = string.format("Leveled %d items (%s, %s / %s, mode %s) in %.1f s.%s%s",
       #J.plans, J.sub == "peak" and "peaks" or "loudness", J.set_name, J.proj, MODES[J.mode], dt,
@@ -1557,26 +1635,32 @@ local function step_job()
   local J = S.job
   if not J then return end
   local t_end = reaper.time_precise() + 0.035
-  local want_tp = (J.kind == "analyze") or J.prm.peak_type == "true"
   while J.i <= #J.items and reaper.time_precise() < t_end do
-    local item = J.items[J.i]
+    local idx = J.i
+    local item = J.items[idx]
     J.i = J.i + 1
+    -- Auto: each item uses the settings of its own category
+    local cat = J.cats and J.cats[idx]
+    local prm = cat and J.set.params[cat.name] or J.prm
+    local want_tp = (J.kind == "analyze") or prm.peak_type == "true"
     if reaper.ValidatePtr2(0, item, "MediaItem*") then
-      local A = analyze_item(item, J.prm.window, want_tp, J.oth.mono_dual)
+      local A = analyze_item(item, prm.window, want_tp, J.oth.mono_dual)
       if A then
-        if J.kind == "level" then
-          local plan = plan_item(A, J.sub, J.mode, J.prm, J.oth)
+        if J.kind == "level" or J.kind == "auto" then
+          local plan = plan_item(A, J.sub, J.mode, prm, J.oth)
           if plan.skip then
             J.silent = J.silent + 1
-            J.rows[#J.rows + 1] = { item = item, name = A.name, skip = plan.skip }
+            J.rows[#J.rows + 1] = { item = item, name = A.name, skip = plan.skip, cat = cat and cat.name }
           else
             plan.A = A
+            plan.cat = cat and cat.name
             J.plans[#J.plans + 1] = plan
             J.rows[#J.rows + 1] = {
               item = item, name = A.name, preP = plan.preP, preL = plan.preL, ltype = plan.ltype,
               gain = plan.item_db, dips = plan.dips, postP = plan.postP, postL = plan.postL,
               clamped = plan.clamped, is_long = plan.is_long, padded = plan.padded,
               len = A.len, target = plan.target, limit = plan.limit, mtype = plan.mtype, smooth_n = plan.smooth_n,
+              cat = cat and cat.name, tie = cat and cat.tie, peak_spec = prm.peak, peak_type = prm.peak_type,
             }
           end
         else
@@ -2219,7 +2303,10 @@ local function draw_controls()
   if S.specs.other.rms_keeps_peak then ll = ll .. " + " .. type_info(PEAK_TYPES, p.peak_type).short end
   if ImGui.Button(ctx, ll .. "###lvlloud", col_w, bh) then start_job("level", "loud") end
   long_tip("level_loud")
-  if ImGui.Button(ctx, "Reset Items", col_w * 2 + ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing), bh) then reset_selected_items() end
+  if ImGui.Button(ctx, "Auto Level (category from name)", col_w, bh) then start_job("auto") end
+  long_tip("auto")
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Reset Items", col_w, bh) then reset_selected_items() end
   long_tip("reset")
   ImGui.EndDisabled(ctx)
 end
@@ -2229,7 +2316,7 @@ local function draw_results()
   if S.job then
     local J = S.job
     local frac = (J.i - 1) / math.max(1, #J.items)
-    ImGui.ProgressBar(ctx, frac, -1, 0, string.format("%s  %d / %d", J.kind == "level" and "Leveling" or "Analyzing", J.i - 1, #J.items))
+    ImGui.ProgressBar(ctx, frac, -1, 0, string.format("%s  %d / %d", J.kind ~= "analyze" and "Leveling" or "Analyzing", J.i - 1, #J.items))
   elseif S.status ~= "" then
     ImGui.TextWrapped(ctx, S.status)
   end
@@ -2250,6 +2337,7 @@ local function draw_results()
   if prm.long_len > 0 then
     spec_txt = spec_txt .. string.format(" | >=%.1fs %s %.1f", prm.long_len, type_info(LOUD_TYPES, prm.long_type).short, prm.long_target)
   end
+  if R.auto then spec_txt = "Auto: category from each file name (preset " .. (R.set_name or "?") .. ")" end
   ImGui.TextDisabled(ctx, spec_txt)
 
   -- cell texts are built once per result set (also used to measure the column widths)
@@ -2284,7 +2372,11 @@ local function draw_results()
       return t
     end
     if R.kind == "level" then
-      R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric" }
+      if R.auto then
+        R.cols = { "Take", "Category", "Pre Peak", "Pre Loud", "Item dB", "Dips", "Post Peak", "Post Loud", "Metric" }
+      else
+        R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric" }
+      end
     elseif R.sub == "full" then
       R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "dLoud", "Status" }
     else
@@ -2294,13 +2386,20 @@ local function draw_results()
     for _, r in ipairs(R.rows) do
       local c = { { r.name ~= "" and r.name or "(unnamed)" } }
       local function add(txt, col, tip) c[#c + 1] = { txt, col, tip } end
+      if R.auto then
+        if r.cat then
+          add(r.cat, r.tie and ORANGE or nil, r.tie and "This name also matches another category just as specific: the first one in the list was used. Make the Name match terms more precise." or nil)
+        else
+          add("-", GREY)
+        end
+      end
       if R.kind == "level" then
         if r.skip then
           add(r.skip, GREY)
-          for _ = 3, #R.cols do add("") end
+          for _ = #c + 1, #R.cols do add("") end
         else
           local ctip = r.clamped and clamped_tip(r) or nil
-          local pover = r.postP > prm.peak + 0.05
+          local pover = r.postP > (r.peak_spec or prm.peak) + 0.05
           add(fmt_db(r.preP)); add(fmt_db(r.preL))
           add(fmt_delta(r.gain), r.clamped and ORANGE or nil, ctip)
           add(tostring(r.dips) .. ((r.smooth_n or 0) > 0 and string.format(" +%d pk", r.smooth_n) or ""), nil,
