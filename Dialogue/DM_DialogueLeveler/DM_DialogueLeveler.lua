@@ -1,0 +1,2385 @@
+-- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
+-- @version 1.1.0
+-- @author DM
+-- @about
+--   Batch dialogue leveler for REAPER (ReaImGui).
+--   * Presets hold a list of projections / categories. Each one has a Peak spec (sample or true peak),
+--     a Loudness spec (RMS, LUFS-M max, LUFS-S max or LUFS-I), a QC range, an optional "long file" rule,
+--     name match terms and the envelope variables (Cycles, Window, Tension).
+--   * Modes: Item volume, Take volume envelope, or Both (item volume for the overall gain,
+--     envelope dips for the syllables / phrases still over spec) - "hand leveled" style.
+--   * Custom search + "Filter Takes" to keep only matching items selected.
+--   * Analyze Max / Analyze Full for QC, Level Peaks / Level Loudness to level. Runs in background, can be cancelled.
+--   Requires ReaImGui (ReaPack > ReaTeam Extensions).
+
+local SCRIPT_NAME  = "DM Dialogue Leveler"
+local VERSION      = "1.1.0"
+local EXT          = "DM_DialogueLeveler"
+local SPEC_VERSION = 4
+local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
+
+if not reaper.ImGui_GetBuiltinPath then
+  reaper.MB("This script requires ReaImGui.\nInstall it with ReaPack: Extensions > ReaPack > Browse packages > 'ReaImGui'.", SCRIPT_NAME, 0)
+  return
+end
+package.path = reaper.ImGui_GetBuiltinPath() .. '/?.lua'
+local ImGui = require 'imgui' '0.9'
+
+local script_path = debug.getinfo(1, 'S').source:match("^@?(.*[\\/])") or ""
+local SPEC_FILE   = script_path .. "DM_DialogueLeveler_Specs.toml"
+
+---------------------------------------------------------------------------------------------------
+-- Utils
+---------------------------------------------------------------------------------------------------
+local LOG10 = math.log(10)
+local function log10(x) return math.log(x) / LOG10 end
+local function to_db(a) a = math.abs(a or 0); if a <= 1e-10 then return -200 end return 20 * log10(a) end
+local function to_amp(d) return 10 ^ (d / 20) end
+local function clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
+local function round(x) return math.floor(x + 0.5) end
+
+local function deep_copy(t)
+  if type(t) ~= "table" then return t end
+  local o = {}
+  for k, v in pairs(t) do o[k] = deep_copy(v) end
+  return o
+end
+
+local function fmt_db(v)
+  if v == nil then return "-" end
+  if v <= -150 then return "-inf" end
+  return string.format("%.1f", v)
+end
+local function fmt_delta(v)
+  if v == nil then return "-" end
+  return string.format("%+.1f", v)
+end
+
+---------------------------------------------------------------------------------------------------
+-- Measurement types
+---------------------------------------------------------------------------------------------------
+local PEAK_TYPES = { { id = "sample", label = "Sample Peak", short = "Peak", unit = "dBFS" },
+                     { id = "true",   label = "True Peak",   short = "TP",   unit = "dBTP" } }
+local LOUD_TYPES = { { id = "rms",    label = "RMS max",    short = "RMS",    unit = "dB" },
+                     { id = "lufs_m", label = "LUFS-M max", short = "LUFS-M", unit = "LUFS" },
+                     { id = "lufs_s", label = "LUFS-S max", short = "LUFS-S", unit = "LUFS" },
+                     { id = "lufs_i", label = "LUFS-I",     short = "LUFS-I", unit = "LUFS" } }
+local function type_info(list, id)
+  for _, t in ipairs(list) do if t.id == id then return t end end
+  return list[1]
+end
+
+---------------------------------------------------------------------------------------------------
+-- Tooltips (shown after a long hover on a label / field)
+---------------------------------------------------------------------------------------------------
+local TIPS = {
+  projections = "Categories (projections) of the current preset.\n\nClick = load its values in the panel on the right (and fill Custom Search if the category has 'Name match' terms).\nRight-click = add, duplicate, rename, move or delete a category.",
+  preset = "Spec preset. Each preset has its own list of categories and values (e.g. one preset per project or per client spec).\n\nNew = empty preset, Copy = duplicate the current one, Rename, Delete.\nEverything is saved in DM_DialogueLeveler_Specs.toml next to the script (human editable).",
+  peak_type = "How the peak is measured.\n\n- Sample Peak: highest sample value (dBFS).\n- True Peak: real peak between samples, 4x oversampled as per ITU-R BS.1770 (dBTP). This is what most delivery specs ask for (e.g. -6 dBTP).",
+  peak = "Peak limit of the category.\n\n- Level Peaks: the file is brought to this peak value.\n- Level Loudness: used as a ceiling when 'Loudness keeps Peak spec' is ticked (Global settings). Passages going over get an envelope dip (Envelope / Both modes) or limit the gain (Item mode).\n- QC: above it = PEAK OVER.",
+  loud_type = "Loudness measurement used for leveling and QC.\n\n- RMS max: loudest RMS over a 'Window' ms window.\n- LUFS-M max: loudest momentary loudness (400 ms). Best for grunts / short files.\n- LUFS-S max: loudest short-term loudness (3 s). For long files.\n- LUFS-I: integrated (gated) loudness of the whole file. Best for dialogue lines.",
+  loud = "Loudness target of the category, in the unit of the measurement chosen above.\n\nLevel Loudness brings every file to this value. QC compares the measured value with this target + the Range.",
+  lo = "Lowest accepted value below the target (negative or 0).\n\ne.g. target -21 and Range - = -3: a file at -24 is OK, at -24.5 it is QUIET.\nOnly used by QC (Analyze), not by leveling.",
+  hi = "Highest accepted value above the target (positive or 0).\n\ne.g. target -21 and Range + = +3: a file at -18 is OK, at -17.5 it is LOUD.\nOnly used by QC (Analyze), not by leveling.",
+  cycles = "Controls how many envelope points are created (Envelope / Both modes).\n\nDips closer than Cycles x Window are merged into one.\n- Low: many small, granular dips (can sound like pumping).\n- High: fewer points, one dip covers a whole syllable or phrase (more natural).\nTypically 2 to 4.",
+  window = "Analysis resolution, in milliseconds.\n\n- Sets the time precision of the envelope dips (and the RMS window).\n- Low (20-50 ms): follows every syllable.\n- High (100+ ms): smoother, fewer points.\nDoesn't change the LUFS definitions (400 ms / 3 s stay fixed).",
+  tension = "Shape of the transitions around an envelope dip (0 to 1).\n\n- 0: long linear ramps (V shape), very smooth transitions.\n- 1: short curved ramps (square shape), the dip hugs the syllable.\nMax ramp length is set with 'Ramp ms' (Global settings).",
+  long_len = "'Long files' rule (0 = off).\n\nItems at least this long (seconds) use the 'Long' measurement and target instead of the normal loudness.\ne.g. short grunts in LUFS-M, grunts longer than 3 s in LUFS-S. The Range stays the same.",
+  long_type = "Loudness measurement used for long files (see 'Long >= (s)').",
+  long_target = "Loudness target for long files (see 'Long >= (s)'). Range - / + also applies.",
+  match = "Search terms linked to the category.\n\nWhen you click the category they're copied into Custom Search: then just press Filter Takes to keep only this category's files.\nSyntax: space separated terms (all required), 'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'dialog gameplay -shout'",
+  ramp_ms = "Max length (ms) of the ramps before / after an envelope dip.\n\nTension shortens it (tension 1 = 20% of this value). Longer = smoother transitions, but the dip bleeds onto neighbouring sounds.",
+  percentile = "Envelope / Both modes: how the overall gain is chosen.\n\nItem volume puts this percentile of the active windows on target; louder passages get dips. The gain is then refined so the measurement lands right on target.\n- 90: 'hand leveling' style (body of the file on target, peaks tamed).\n- 100: gain based on the loudest passage (almost no dips).",
+  gate_db = "Silence threshold (dB RMS).\n\nQuieter windows are ignored when computing the gain and the dips (silences, room tone, reverb tails). Doesn't change LUFS-I, which has its own BS.1770 gating.",
+  max_boost = "Maximum gain (dB) an item can receive.\n\nAvoids pushing up an almost empty or very quiet file (and its noise floor). If the target isn't reached because of this limit, the value is shown in orange in the results.",
+  ceiling = "Absolute peak ceiling after leveling, in the category's peak type (Sample or True Peak).\n\nAlways applied, even when 'Loudness keeps Peak spec' is unticked.",
+  tolerance = "Margin (dB) before creating an envelope dip.\n\nA passage must be over spec by more than this to be corrected. Higher = fewer points, cleaner envelope.",
+  ride = "Ride the level syllable by syllable, like a very precise compressor + expander drawn as envelope points.\n\nSyllables louder than the file's median level are turned down, quieter ones turned up; then the overall gain puts the file back on its loudness target (and under the Peak spec).\n\nUnticked: Naughty Dog behaviour, only dips on what goes over spec.\nIgnored in Item mode. Loudness is measured (K-weighted) over Window, min 100 ms. Cycles / Tension / Ramp shape the envelope.",
+  ride_range = "Dead zone around the file's median level (LU).\n\nSyllables within +/- this range are left alone; only the part beyond it is corrected.\n- Small (0-1): very even, like heavy compression.\n- Large (3-6): only the outliers are touched, most natural.",
+  ride_amount = "How much of the correction is applied, like a compression ratio.\n\n100% = syllables are brought fully to the edge of the range.\n50% = halfway there, keeps more of the original dynamics.",
+  ride_cut = "Maximum gain reduction the ride applies on a loud syllable (dB).\n\nThe Peak spec can still dip further if a peak goes over.",
+  ride_boost = "Maximum gain the ride adds on a quiet syllable (dB).\n\nKeep it low (2-4 dB) so breaths and noise aren't lifted. Windows under the Gate are never boosted. Max 6 dB (take envelope limit).",
+  smooth = "Gently rounds the peaks that stick out of the surrounding level, like a fast compressor placed before your processing chain.\n\nEach 5 ms block whose peak is more than 'Crest threshold' above the local RMS (Window) gets a short envelope dip. Leveling then works on the smoothed sound, so every stage does a little and no single process does all the work.\n\nIgnored in Item mode.",
+  smooth_crest = "How far a peak may stick out above the local RMS (Window) before it's reduced, in dB.\n\nVoice is typically 10-14 dB of crest. Lower = more peaks touched (more compression), higher = only the spikes (plosives, hard attacks).",
+  smooth_amount = "Share of the excess removed, like a compression ratio.\n\n50% = a peak 4 dB over the threshold is reduced by 2 dB. 100% = brought right to the threshold.",
+  smooth_max = "Maximum reduction on a single peak (dB). Keeps the smoothing gentle: 2-4 dB is usually inaudible.",
+  smooth_ramp = "Attack / release of each peak dip (ms).\n\nShort (1-3 ms) = only the transient is touched but can click on low sounds. Longer (5-10 ms) = smoother, takes a bit of the syllable with it.",
+  i_dip_above = "LUFS-I categories only (dialogue).\n\nThe overall gain brings the integrated loudness on target; words whose LUFS-M goes more than this above the target get an envelope dip.\ne.g. target -21 and 4: dips on words above -17 LUFS-M.",
+  rms_keeps_peak = "Ticked: Level Loudness levels loudness AND peaks in one pass. The file goes to the loudness target while staying under the category's Peak spec: passages that would go over get a dip (Envelope / Both) or the gain is limited (Item).\nUnticked: only the 'Ceiling' is respected.",
+  mono_dual = "Measures mono files as dual mono (+3 LU), like some meters do.\n\nSet it so values match the client's QC tool. Off by default (BS.1770: mono = one channel).",
+  search = "Filter on take names, used by 'Filter Takes'.\n\nSpace separated terms, all required, case-insensitive.\n'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'effort hard|heavy'  /  'dialog -menu'\nFilled automatically by the category's 'Name match'.",
+  relevel = "Ticked: every selected item is (re)leveled.\nUnticked: items already leveled by the tool are skipped. Handy to work in batches over thousands of files without redoing what's done.",
+  mode = "What the tool changes.\n\n- Item: item volume only, the whole file goes up / down (good for short efforts).\n- Envelope: take volume envelope only (base level + dips, boost limited to +6 dB).\n- Both: item volume for the overall gain + envelope dips on what goes over. Closest to hand leveling.",
+  analyze_max = "Measures each selected item (item volume + envelope included) against the category: peak, loudness (category's measurement), distance to target and status OK / LOUD / QUIET / PEAK OVER.",
+  analyze_full = "Like Analyze Max but with every measurement: Sample Peak, True Peak, RMS, LUFS-M, LUFS-S, LUFS-I and length.",
+  filter = "Keeps only the items whose take name matches Custom Search.\n\n- Items selected: the selection is narrowed to the matching ones.\n- Nothing selected: the whole project is searched and the matching items are selected.",
+  cancel = "Stops the running analysis / leveling. Nothing is changed.",
+  level_peak = "Levels the selected items so their peak (Sample or True Peak, per category) sits at the 'Peak' value. Loudness is not targeted.",
+  level_loud = "Levels the selected items to the category's loudness target (and the 'Long' target for long files), with the chosen Mode. One undo point for the whole batch.\n\nWith 'Loudness keeps Peak spec' ticked (Global settings, default) the Peak spec is respected at the same time: '+ TP' / '+ Peak' in the button name.",
+  reset = "Puts the selected items back to their original state: item volume 0 dB and take volume envelope removed (not just emptied). The take volume, take FX and fades are not touched.\n\nOne undo point (Ctrl+Z to get the leveling back).",
+}
+
+local ctx -- created later
+
+local function long_tip(key)
+  local text = TIPS[key]
+  if not text then return end
+  if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayNormal | ImGui.HoveredFlags_NoSharedDelay) then
+    if ImGui.BeginTooltip(ctx) then
+      ImGui.PushTextWrapPos(ctx, ImGui.GetFontSize(ctx) * 30)
+      ImGui.Text(ctx, text)
+      ImGui.PopTextWrapPos(ctx)
+      ImGui.EndTooltip(ctx)
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Specs (stored in DM_DialogueLeveler_Specs.toml next to the script)
+---------------------------------------------------------------------------------------------------
+local PARAM_DEFAULTS = {
+  peak = -6, peak_type = "sample",
+  loud = -20, loud_type = "rms",
+  lo = -1, hi = 1,
+  long_len = 0, long_type = "lufs_s", long_target = -20,
+  cycles = 3, window = 50, tension = 0.3,
+  match = "",
+  ride = false, ride_range = 2, ride_amount = 100, ride_cut = 8, ride_boost = 4,
+  smooth = true, smooth_crest = 12, smooth_amount = 50, smooth_max = 3, smooth_ramp = 5,
+}
+
+local function P(peak, loud, cycles, window, tension)
+  local p = deep_copy(PARAM_DEFAULTS)
+  p.peak, p.loud, p.cycles, p.window, p.tension = peak, loud, cycles, window, tension
+  return p
+end
+
+local ND_PROJ = { "Custom", "Breaths", "Whispered", "Self", "Spoken", "Spojected", "Projected", "Combat-Projected", "Everything" }
+
+-- NOTE: Lines / Efforts values are placeholders (Naughty Dog style presets).
+local function default_specs()
+  return {
+    version = SPEC_VERSION,
+    order = { "Lines", "Efforts" },
+    sets = {
+      ["Lines"] = { projections = deep_copy(ND_PROJ), params = {
+        ["Custom"]           = P(-6,  -20, 3, 50, 0.3),
+        ["Breaths"]          = P(-20, -36, 2, 60, 0.2),
+        ["Whispered"]        = P(-15, -31, 3, 50, 0.3),
+        ["Self"]             = P(-12, -27, 3, 50, 0.3),
+        ["Spoken"]           = P(-8,  -23, 3, 50, 0.3),
+        ["Spojected"]        = P(-6,  -21, 3, 50, 0.3),
+        ["Projected"]        = P(-4,  -18, 3, 40, 0.4),
+        ["Combat-Projected"] = P(-3,  -16, 3, 40, 0.4),
+        ["Everything"]       = P(-6,  -20, 3, 50, 0.3),
+      } },
+      ["Efforts"] = { projections = deep_copy(ND_PROJ), params = {
+        ["Custom"]           = P(-6,  -20, 2, 30, 0.3),
+        ["Breaths"]          = P(-18, -34, 2, 40, 0.2),
+        ["Whispered"]        = P(-14, -30, 2, 30, 0.3),
+        ["Self"]             = P(-10, -25, 2, 30, 0.3),
+        ["Spoken"]           = P(-6,  -21, 2, 30, 0.3),
+        ["Spojected"]        = P(-4,  -19, 2, 30, 0.3),
+        ["Projected"]        = P(-3,  -16, 2, 30, 0.4),
+        ["Combat-Projected"] = P(-2,  -14, 2, 30, 0.4),
+        ["Everything"]       = P(-4,  -18, 2, 30, 0.3),
+      } },
+    },
+    other = {
+      ramp_ms        = 40,
+      percentile     = 90,
+      gate_db        = -50,
+      max_boost      = 24,
+      ceiling        = -1,
+      tolerance      = 0.5,
+      rms_keeps_peak = true,
+      i_dip_above    = 4,
+      mono_dual      = false,
+    },
+  }
+end
+
+local function fix_params(p)
+  if type(p.rms) == "number" and type(p.loud) ~= "number" then p.loud = p.rms end -- v1 -> v2
+  p.rms = nil
+  for k, v in pairs(PARAM_DEFAULTS) do if type(p[k]) ~= type(v) then p[k] = deep_copy(v) end end
+  p.peak_type = type_info(PEAK_TYPES, p.peak_type).id
+  p.loud_type = type_info(LOUD_TYPES, p.loud_type).id
+  p.long_type = type_info(LOUD_TYPES, p.long_type).id
+  return p
+end
+
+---------------------------------------------------------------------------------------------------
+-- Spec file: TOML (human editable). One [[preset]] per preset, one [[preset.category]] per category,
+-- in display order. A legacy DM_DialogueLeveler_Specs.lua is converted once and kept as .bak.
+---------------------------------------------------------------------------------------------------
+local SPEC_LEGACY = script_path .. "DM_DialogueLeveler_Specs.lua"
+local spec_error  = nil -- set when the TOML can't be read: the file is then never overwritten
+local spec_warn   = nil -- unknown keys, renamed duplicates...
+
+local PARAM_KEYS = {
+  { "match",         "name terms copied into Custom Search ('a|b' = or, '-x' = exclude)" },
+  { "peak_type",     "\"sample\" | \"true\"" },
+  { "peak",          "peak limit (dBFS or dBTP)" },
+  { "loud_type",     "\"rms\" | \"lufs_m\" | \"lufs_s\" | \"lufs_i\"" },
+  { "loud",          "loudness target" },
+  { "lo",            "QC range below target (<= 0)" },
+  { "hi",            "QC range above target (>= 0)" },
+  { "long_len",      "items >= this many seconds use long_type / long_target (0 = off)" },
+  { "long_type",     "" },
+  { "long_target",   "" },
+  { "cycles",        "dips closer than cycles x window are merged" },
+  { "window",        "analysis window (ms)" },
+  { "tension",       "0 = long linear ramps, 1 = short square ramps" },
+  { "ride",          "turn down loud / turn up quiet syllables" },
+  { "ride_range",    "dead zone around the median (LU)" },
+  { "ride_amount",   "% of the correction applied" },
+  { "ride_cut",      "max cut (dB)" },
+  { "ride_boost",    "max boost (dB, <= 6)" },
+  { "smooth",        "gently smooth peaks sticking out of the local level" },
+  { "smooth_crest",  "peaks more than this above the local RMS are reduced (dB)" },
+  { "smooth_amount", "% of the excess removed (like a ratio)" },
+  { "smooth_max",    "max reduction per peak (dB)" },
+  { "smooth_ramp",   "attack / release of the peak dips (ms)" },
+}
+local OTHER_KEYS = {
+  { "ramp_ms",        "max ramp length around a dip (ms)" },
+  { "percentile",     "Both / Envelope: percentile of the loud windows put on target" },
+  { "gate_db",        "windows under this RMS (dB) are ignored" },
+  { "max_boost",      "max gain applied to an item (dB)" },
+  { "ceiling",        "absolute peak ceiling" },
+  { "tolerance",      "over spec by more than this = dip (dB)" },
+  { "rms_keeps_peak", "Level Loudness also keeps peaks under the Peak spec" },
+  { "i_dip_above",    "LUFS-I: dips where LUFS-M goes this far above target" },
+  { "mono_dual",      "mono files measured as dual mono (+3 LU)" },
+}
+
+local TOML_HEADER = [==[
+# DM Dialogue Leveler - spec presets
+#
+# Edit freely, then More > Reload spec file in the tool (changes made in the tool are saved here,
+# so reload before editing in the tool again). Comments you add are not kept when the tool saves.
+#
+# [other]              global settings
+# [[preset]]           one block per preset: name = "..."
+# [[preset.category]]  one block per category of the preset above, in display order: name = "..." + values.
+#                      Missing values take their default.
+]==]
+
+local function toml_value(v)
+  local tv = type(v)
+  if tv == "boolean" then return tostring(v) end
+  if tv == "number" then
+    if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%d", v) end
+    return (string.format("%.6f", v):gsub("0+$", ""):gsub("%.$", ".0"))
+  end
+  local s = tostring(v):gsub('[%c"\\]', function(c)
+    if c == '"' then return '\\"' elseif c == "\\" then return "\\\\"
+    elseif c == "\n" then return "\\n" elseif c == "\t" then return "\\t"
+    else return string.format("\\u%04X", c:byte()) end
+  end)
+  return '"' .. s .. '"'
+end
+
+local function save_specs(specs)
+  if spec_error then return false end
+  local out = { TOML_HEADER, "version = " .. SPEC_VERSION .. "                                 # file format, don't change", "" }
+  local function kv(key, v, comment, width)
+    local line = string.format("%-" .. (width or 14) .. "s = %s", key, toml_value(v))
+    if comment and comment ~= "" then line = string.format("%-44s # %s", line, comment) end
+    out[#out + 1] = line
+  end
+  out[#out + 1] = "[other]"
+  for _, k in ipairs(OTHER_KEYS) do kv(k[1], specs.other[k[1]], k[2], 14) end
+  for si, sn in ipairs(specs.order) do
+    local set = specs.sets[sn]
+    out[#out + 1] = ""
+    out[#out + 1] = "# " .. string.rep("=", 98)
+    out[#out + 1] = "[[preset]]"
+    kv("name", sn)
+    for ci, pn in ipairs(set.projections) do
+      local p = set.params[pn]
+      out[#out + 1] = ""
+      out[#out + 1] = "  [[preset.category]]"
+      out[#out + 1] = "  " .. string.format("%-14s = %s", "name", toml_value(pn))
+      for _, k in ipairs(PARAM_KEYS) do
+        -- comments only on the first category of the first preset, to keep the file readable
+        local line = string.format("  %-14s = %s", k[1], toml_value(p[k[1]]))
+        if si == 1 and ci == 1 and k[2] ~= "" then line = string.format("%-46s # %s", line, k[2]) end
+        out[#out + 1] = line
+      end
+    end
+  end
+  local f = io.open(SPEC_FILE, "wb")
+  if not f then return false end
+  f:write(table.concat(out, "\n") .. "\n")
+  f:close()
+  return true
+end
+
+-- Minimal TOML reader: comments, [table], [[array.of.tables]], key = string / number / bool / array.
+local function toml_parse(text)
+  local root = { other = {}, preset = {} }
+  local cur, ln = root, 0
+  local function fail(msg) return nil, string.format("line %d: %s", ln, msg) end
+
+  local function parse_value(s)
+    local c = s:sub(1, 1)
+    if c == '"' then
+      local out, i = {}, 2
+      while i <= #s do
+        local ch = s:sub(i, i)
+        if ch == '"' then return table.concat(out), s:sub(i + 1) end
+        if ch == "\\" then
+          local e = s:sub(i + 1, i + 1)
+          local map = { n = "\n", t = "\t", r = "\r", ['"'] = '"', ["\\"] = "\\" }
+          if map[e] then out[#out + 1] = map[e]; i = i + 2
+          elseif e == "u" then
+            local cp = tonumber(s:sub(i + 2, i + 5), 16)
+            out[#out + 1] = (cp and cp < 128) and string.char(cp) or "?"; i = i + 6
+          else return nil, nil, "bad escape \\" .. e end
+        else
+          out[#out + 1] = ch; i = i + 1
+        end
+      end
+      return nil, nil, "unterminated string"
+    elseif c == "'" then
+      local str, rest = s:match("^'([^']*)'(.*)$")
+      if not str then return nil, nil, "unterminated string" end
+      return str, rest
+    elseif c == "[" then
+      local arr, rest = {}, s:sub(2)
+      while true do
+        rest = rest:match("^%s*(.*)$")
+        if rest:sub(1, 1) == "]" then return arr, rest:sub(2) end
+        local v, r2, e = parse_value(rest)
+        if e then return nil, nil, e end
+        arr[#arr + 1] = v
+        rest = r2:match("^%s*(.*)$")
+        if rest:sub(1, 1) == "," then rest = rest:sub(2)
+        elseif rest:sub(1, 1) ~= "]" then return nil, nil, "expected ',' or ']' in array" end
+      end
+    else
+      local w, rest = s:match("^([%w%.%+%-_]+)(.*)$")
+      if not w then return nil, nil, "missing value" end
+      if w == "true" then return true, rest end
+      if w == "false" then return false, rest end
+      local n = tonumber((w:gsub("_", "")))
+      if not n then return nil, nil, "invalid value '" .. w .. "' (strings need quotes)" end
+      return n, rest
+    end
+  end
+
+  text = text:gsub("^\239\187\191", "")
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    ln = ln + 1
+    local s = line:gsub("\r$", ""):match("^%s*(.-)%s*$")
+    if s == "" or s:sub(1, 1) == "#" then
+      -- nothing
+    elseif s:sub(1, 2) == "[[" then
+      local name, rest = s:match("^%[%[%s*([^%]]-)%s*%]%](.*)$")
+      if not name or not rest:match("^%s*$") and not rest:match("^%s*#") then return fail("bad table header") end
+      if name == "preset" then
+        cur = { category = {} }
+        root.preset[#root.preset + 1] = cur
+      elseif name == "preset.category" then
+        local pr = root.preset[#root.preset]
+        if not pr then return fail("[[preset.category]] before any [[preset]]") end
+        cur = {}
+        pr.category[#pr.category + 1] = cur
+      else
+        return fail("unknown table [[" .. name .. "]]")
+      end
+    elseif s:sub(1, 1) == "[" then
+      local name, rest = s:match("^%[%s*([^%]]-)%s*%](.*)$")
+      if not name or not rest:match("^%s*$") and not rest:match("^%s*#") then return fail("bad table header") end
+      if name ~= "other" then return fail("unknown table [" .. name .. "]") end
+      cur = root.other
+    else
+      local key, rest = s:match("^([%w_%-]+)%s*=%s*(.*)$")
+      if not key then key, rest = s:match('^"([^"]+)"%s*=%s*(.*)$') end
+      if not key then return fail("expected key = value") end
+      local v, r2, e = parse_value(rest)
+      if e then return fail(e) end
+      if not r2:match("^%s*$") and not r2:match("^%s*#") then return fail("unexpected text after the value of '" .. key .. "'") end
+      if cur[key] ~= nil then return fail("duplicate key '" .. key .. "'") end
+      cur[key] = v
+    end
+  end
+  return root
+end
+
+local function specs_from_toml(root)
+  local def = default_specs()
+  local warns = {}
+  local specs = { version = SPEC_VERSION, order = {}, sets = {}, other = {} }
+  for k, v in pairs(def.other) do
+    local x = root.other[k]
+    if x ~= nil and type(x) ~= type(v) then warns[#warns + 1] = "[other] " .. k .. ": wrong type, default used" end
+    specs.other[k] = (type(x) == type(v)) and x or v
+  end
+  for k in pairs(root.other) do if def.other[k] == nil then warns[#warns + 1] = "[other] unknown key '" .. k .. "'" end end
+  for i, pr in ipairs(root.preset) do
+    local name = (type(pr.name) == "string" and pr.name:match("%S")) and pr.name or ("Preset " .. i)
+    while specs.sets[name] do name = name .. " (2)"; warns[#warns + 1] = "duplicate preset renamed '" .. name .. "'" end
+    local set = { projections = {}, params = {} }
+    for j, c in ipairs(pr.category or {}) do
+      local cn = (type(c.name) == "string" and c.name:match("%S")) and c.name or ("Category " .. j)
+      while set.params[cn] do cn = cn .. " (2)"; warns[#warns + 1] = name .. ": duplicate category renamed '" .. cn .. "'" end
+      local p = deep_copy(PARAM_DEFAULTS)
+      for k, v in pairs(c) do
+        if k ~= "name" then
+          if PARAM_DEFAULTS[k] == nil then warns[#warns + 1] = name .. " / " .. cn .. ": unknown key '" .. k .. "'"
+          elseif type(v) ~= type(PARAM_DEFAULTS[k]) then warns[#warns + 1] = name .. " / " .. cn .. ": '" .. k .. "' has the wrong type, default used"
+          else p[k] = v end
+        end
+      end
+      set.projections[#set.projections + 1] = cn
+      set.params[cn] = fix_params(p)
+    end
+    if #set.projections == 0 then set.projections = { "Custom" }; set.params.Custom = deep_copy(PARAM_DEFAULTS) end
+    specs.sets[name] = set
+    specs.order[#specs.order + 1] = name
+  end
+  if #specs.order == 0 then
+    warns[#warns + 1] = "no [[preset]] in the file, default presets used"
+    specs.order, specs.sets = def.order, def.sets
+  end
+  return specs, warns
+end
+
+-- legacy Lua spec file (v1 / v2) -> internal structure
+local function load_legacy_lua()
+  local def = default_specs()
+  local chunk = loadfile(SPEC_LEGACY)
+  if not chunk then return nil end
+  local ok, t = pcall(chunk)
+  if not ok or type(t) ~= "table" or type(t.sets) ~= "table" then return nil end
+  if (tonumber(t.version) or 1) < 2 then
+    local plist = (type(t.projections) == "table" and #t.projections > 0) and t.projections or ND_PROJ
+    for name, set in pairs(t.sets) do
+      if type(set) == "table" and set.params == nil then
+        local list, known = {}, {}
+        for _, pn in ipairs(plist) do if type(set[pn]) == "table" then list[#list + 1] = pn; known[pn] = true end end
+        for pn, v in pairs(set) do if not known[pn] and type(v) == "table" then list[#list + 1] = pn end end
+        local params = {}
+        for _, pn in ipairs(list) do params[pn] = set[pn] end
+        t.sets[name] = { projections = list, params = params }
+      end
+    end
+    if type(t.order) ~= "table" then t.order = {} end
+    for _, n in ipairs(def.order) do
+      if not t.sets[n] then t.sets[n] = def.sets[n]; t.order[#t.order + 1] = n end
+    end
+  end
+  local specs = { version = SPEC_VERSION, order = {}, sets = {}, other = {} }
+  local seen = {}
+  local names = {}
+  for _, n in ipairs(type(t.order) == "table" and t.order or {}) do names[#names + 1] = n end
+  for n in pairs(t.sets) do names[#names + 1] = n end
+  for _, n in ipairs(names) do
+    local set = t.sets[n]
+    if type(set) == "table" and not seen[n] then
+      seen[n] = true
+      local s = { projections = {}, params = {} }
+      for _, pn in ipairs(type(set.projections) == "table" and set.projections or {}) do
+        if type(pn) == "string" and not s.params[pn] then
+          s.projections[#s.projections + 1] = pn
+          s.params[pn] = fix_params(type(set.params) == "table" and type(set.params[pn]) == "table" and set.params[pn] or deep_copy(PARAM_DEFAULTS))
+        end
+      end
+      if #s.projections == 0 then s.projections = { "Custom" }; s.params.Custom = deep_copy(PARAM_DEFAULTS) end
+      specs.sets[n] = s
+      specs.order[#specs.order + 1] = n
+    end
+  end
+  local o = type(t.other) == "table" and t.other or {}
+  for k, v in pairs(def.other) do specs.other[k] = (type(o[k]) == type(v)) and o[k] or v end
+  if #specs.order == 0 then return nil end
+  return specs
+end
+
+local function load_specs()
+  spec_error, spec_warn = nil, nil
+  local f = io.open(SPEC_FILE, "rb")
+  if f then
+    local txt = f:read("a")
+    f:close()
+    local root, e = toml_parse(txt)
+    if not root then
+      spec_error = "Spec file error, " .. e .. ". Fix it then More > Reload spec file (the file won't be overwritten meanwhile)."
+      return default_specs()
+    end
+    local specs, warns = specs_from_toml(root)
+    if #warns > 0 then spec_warn = table.concat(warns, "\n") end
+    -- file written by an older version: save it in the current format
+    if (tonumber(root.version) or 3) < 4 then
+      save_specs(specs)
+    end
+    return specs
+  end
+  -- first run of this version: convert the legacy Lua file (kept as .bak) or write the defaults
+  local specs = load_legacy_lua()
+  local converted = specs ~= nil
+  specs = specs or default_specs()
+  save_specs(specs)
+  if converted then os.rename(SPEC_LEGACY, SPEC_LEGACY .. ".bak") end
+  return specs
+end
+
+---------------------------------------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------------------------------------
+local MODES = { "Item", "Envelope", "Both" }
+local MODE_ITEM, MODE_ENV, MODE_BOTH = 1, 2, 3
+
+local S = {
+  specs    = load_specs(),
+  set_name = reaper.GetExtState(EXT, "set"),
+  proj     = reaper.GetExtState(EXT, "proj"),
+  mode     = tonumber(reaper.GetExtState(EXT, "mode")) or MODE_BOTH,
+  relevel  = reaper.GetExtState(EXT, "relevel") ~= "0",
+  search   = reaper.GetExtState(EXT, "search"),
+  job      = nil,
+  results  = nil,
+  status   = "",
+  dock_req = nil,
+  popup    = nil,
+  edit_name = "",
+  edit_target = nil,
+  top_h    = tonumber(reaper.GetExtState(EXT, "top_h")) or 400,
+  left_w   = tonumber(reaper.GetExtState(EXT, "left_w")),
+  results_id = 0,
+}
+
+local function cur_set() return S.specs.sets[S.set_name] end
+local function cur_params() return cur_set().params[S.proj] end
+
+local function validate_selection()
+  if not S.specs.sets[S.set_name] then S.set_name = S.specs.order[1] end
+  local set = cur_set()
+  if not set.params[S.proj] then S.proj = set.projections[1] end
+end
+validate_selection()
+S.mode = clamp(math.floor(S.mode), 1, 3)
+
+local function save_ui_state()
+  reaper.SetExtState(EXT, "set", S.set_name or "", true)
+  reaper.SetExtState(EXT, "proj", S.proj or "", true)
+  reaper.SetExtState(EXT, "mode", tostring(S.mode), true)
+  reaper.SetExtState(EXT, "relevel", S.relevel and "1" or "0", true)
+  reaper.SetExtState(EXT, "search", S.search or "", true)
+end
+
+local function select_projection(pn)
+  S.proj = pn
+  local m = cur_params().match
+  if m and m:match("%S") then S.search = m end
+  save_ui_state()
+end
+
+-- true when the item is shorter than the measurement window (it's then padded with silence and reads low)
+local function is_padded(ltype, len)
+  return (ltype == "lufs_s" and len < 3.0) or ((ltype == "lufs_m" or ltype == "lufs_i") and len < 0.4)
+end
+
+-- loudness spec for an item (long file rule)
+local function effective_loud(prm, len)
+  if prm.long_len and prm.long_len > 0 and len >= prm.long_len then
+    return prm.long_type, prm.long_target, true
+  end
+  return prm.loud_type, prm.loud, false
+end
+
+---------------------------------------------------------------------------------------------------
+-- Item helpers
+---------------------------------------------------------------------------------------------------
+local function take_name(take)
+  local _, n = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+  return n or ""
+end
+
+local function get_selected_audio_items()
+  local list = {}
+  for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+    local item = reaper.GetSelectedMediaItem(0, i)
+    local take = reaper.GetActiveTake(item)
+    if take and not reaper.TakeIsMIDI(take) then list[#list + 1] = item end
+  end
+  return list
+end
+
+local function is_leveled(item)
+  local _, v = reaper.GetSetMediaItemInfo_String(item, "P_EXT:" .. EXT, "", false)
+  return v ~= nil and v ~= ""
+end
+
+-- Space separated terms, all must match (case-insensitive). 'a|b' = a or b, '-term' excludes.
+local function name_matches(name, query)
+  name = name:lower()
+  for term in query:lower():gmatch("%S+") do
+    local neg = false
+    if term:sub(1, 1) == "-" and #term > 1 then neg, term = true, term:sub(2) end
+    local hit = false
+    for alt in term:gmatch("[^|]+") do
+      if name:find(alt, 1, true) then hit = true; break end
+    end
+    if hit == neg then return false end
+  end
+  return true
+end
+
+local function filter_takes()
+  local q = S.search or ""
+  if q:match("^%s*$") then S.status = "Custom Search is empty: nothing filtered."; return end
+  local total, kept = reaper.CountSelectedMediaItems(0), 0
+  reaper.Undo_BeginBlock()
+  reaper.PreventUIRefresh(1)
+  if total > 0 then
+    -- narrow the current selection
+    for i = total - 1, 0, -1 do
+      local item = reaper.GetSelectedMediaItem(0, i)
+      local take = reaper.GetActiveTake(item)
+      if take and name_matches(take_name(take), q) then kept = kept + 1
+      else reaper.SetMediaItemSelected(item, false) end
+    end
+    S.status = string.format("Filter '%s': kept %d / %d selected items.", q, kept, total)
+  else
+    -- nothing selected: search the whole project and select the matches
+    total = reaper.CountMediaItems(0)
+    for i = 0, total - 1 do
+      local item = reaper.GetMediaItem(0, i)
+      local take = reaper.GetActiveTake(item)
+      if take and name_matches(take_name(take), q) then
+        reaper.SetMediaItemSelected(item, true); kept = kept + 1
+      end
+    end
+    S.status = string.format("Filter '%s': nothing was selected, %d / %d items of the project selected.", q, kept, total)
+  end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock(SCRIPT_NAME .. ": filter takes", -1)
+end
+
+local function select_only(items)
+  reaper.PreventUIRefresh(1)
+  reaper.Main_OnCommand(40289, 0) -- Item: Unselect all items
+  for _, it in ipairs(items) do
+    if reaper.ValidatePtr2(0, it, "MediaItem*") then reaper.SetMediaItemSelected(it, true) end
+  end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+end
+
+local function focus_item(item)
+  if not reaper.ValidatePtr2(0, item, "MediaItem*") then return end
+  select_only({ item })
+  reaper.SetEditCurPos(reaper.GetMediaItemInfo_Value(item, "D_POSITION"), true, false)
+  local tr = reaper.GetMediaItem_Track(item)
+  if tr then reaper.SetOnlyTrackSelected(tr); reaper.Main_OnCommand(40913, 0) end -- scroll selected track into view
+end
+
+---------------------------------------------------------------------------------------------------
+-- DSP: K-weighting (ITU-R BS.1770) and 4x true peak interpolation
+---------------------------------------------------------------------------------------------------
+local function k_coefs(sr)
+  local f0, G, Q = 1681.974450955533, 3.999843853973347, 0.7071752369554196
+  local K = math.tan(math.pi * f0 / sr)
+  local Vh = 10 ^ (G / 20)
+  local Vb = Vh ^ 0.4996667741545416
+  local a0 = 1 + K / Q + K * K
+  local s = { b0 = (Vh + Vb * K / Q + K * K) / a0, b1 = 2 * (K * K - Vh) / a0, b2 = (Vh - Vb * K / Q + K * K) / a0,
+              a1 = 2 * (K * K - 1) / a0, a2 = (1 - K / Q + K * K) / a0 }
+  f0, Q = 38.13547087602444, 0.5003270373238773
+  K = math.tan(math.pi * f0 / sr)
+  local d = 1 + K / Q + K * K
+  local h = { a1 = 2 * (K * K - 1) / d, a2 = (1 - K / Q + K * K) / d }
+  return s, h
+end
+
+-- BS.1770-4 Annex 2 polyphase FIR (4x, 12 taps per phase)
+local TP_COEF = {
+  { 0.0017089843750, 0.0109863281250, -0.0196533203125, 0.0332031250000, -0.0594482421875, 0.1373291015625,
+    0.9721679687500, -0.1022949218750, 0.0476074218750, -0.0266113281250, 0.0148925781250, -0.0083007812500 },
+  { -0.0291748046875, 0.0292968750000, -0.0517578125000, 0.0891113281250, -0.1665039062500, 0.4650878906250,
+    0.7797851562500, -0.2003173828125, 0.1015625000000, -0.0582275390625, 0.0330810546875, -0.0189208984375 },
+  { -0.0189208984375, 0.0330810546875, -0.0582275390625, 0.1015625000000, -0.2003173828125, 0.7797851562500,
+    0.4650878906250, -0.1665039062500, 0.0891113281250, -0.0517578125000, 0.0292968750000, -0.0291748046875 },
+  { -0.0083007812500, 0.0148925781250, -0.0266113281250, 0.0476074218750, -0.1022949218750, 0.9721679687500,
+    0.1373291015625, -0.0594482421875, 0.0332031250000, -0.0196533203125, 0.0109863281250, 0.0017089843750 },
+}
+
+---------------------------------------------------------------------------------------------------
+-- Analysis
+--   Reads the take source (take volume forced to 0 dB and take volume envelope bypassed while reading)
+--   into "hops" of Window/2. Per hop: sample peak, true peak, mean power, K-weighted power.
+--   Every metric (RMS, LUFS-M/S/I, peaks) is rebuilt from the hops, with or without gains.
+---------------------------------------------------------------------------------------------------
+local function analyze_item(item, window_ms, want_tp, mono_dual)
+  local take = reaper.GetActiveTake(item)
+  if not take or reaper.TakeIsMIDI(take) then return nil end
+  local len   = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+  local tvol  = reaper.GetMediaItemTakeInfo_Value(take, "D_VOL")
+  local ivol  = reaper.GetMediaItemInfo_Value(item, "D_VOL")
+  local src   = reaper.GetMediaItemTake_Source(take)
+  local sr    = reaper.GetMediaSourceSampleRate(src)
+  if not sr or sr <= 0 then sr = 48000 end
+  local nch   = clamp(reaper.GetMediaSourceNumChannels(src) or 1, 1, 16)
+
+  local env = reaper.GetTakeEnvelopeByName(take, "Volume")
+  local env_chunk, env_active = nil, false
+  if env and reaper.CountEnvelopePoints(env) > 0 then
+    local _, ch = reaper.GetEnvelopeStateChunk(env, "", false)
+    env_chunk = ch
+    env_active = ch:match("\nACT 1") ~= nil or ch:match("\nACT%s") == nil
+  end
+
+  reaper.PreventUIRefresh(1)
+  if tvol ~= 1 then reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", 1) end
+  if env_chunk and env_active then
+    reaper.SetEnvelopeStateChunk(env, (env_chunk:gsub("\nACT 1", "\nACT 0", 1)), false)
+  end
+
+  local acc   = reaper.CreateTakeAudioAccessor(take)
+  local t0    = reaper.GetAudioAccessorStartTime(acc)
+  local t1    = reaper.GetAudioAccessorEndTime(acc)
+  local win   = math.max(5, window_ms) / 1000
+  local hopN  = math.max(1, math.floor(FINE_HOP * sr + 0.5)) -- 5 ms resolution, windows are built from hops
+  local hop   = hopN / sr
+  local total = math.max(0, math.floor((t1 - t0) * sr))
+  local CH    = 16384
+  local buf   = reaper.new_array(CH * nch)
+
+  local ks, kh = k_coefs(sr)
+  local sb0, sb1, sb2, sa1, sa2 = ks.b0, ks.b1, ks.b2, ks.a1, ks.a2
+  local ha1, ha2 = kh.a1, kh.a2
+  local x1, x2, y1, y2, z1, z2, ring = {}, {}, {}, {}, {}, {}, {}
+  for c = 1, nch do
+    x1[c], x2[c], y1[c], y2[c], z1[c], z2[c] = 0, 0, 0, 0, 0, 0
+    local r = {}
+    for i = 0, 11 do r[i] = 0 end
+    ring[c] = r
+  end
+  local rpos = 0
+  local C1, C2, C3, C4 = TP_COEF[1], TP_COEF[2], TP_COEF[3], TP_COEF[4]
+  local kmul = (nch == 1 and mono_dual) and 2 or 1
+
+  local hpk, htp, hpow, hk, hcnt = {}, {}, {}, {}, {}
+  local h, in_hop, cur_pk, cur_tp, cur_pow, cur_k = 1, 0, 0, 0, 0, 0
+  local run_max = 0
+  local pos = 0
+  local inv_nch = 1 / nch
+  while pos < total do
+    local n = math.min(CH, total - pos)
+    buf.clear()
+    reaper.GetAudioAccessorSamples(acc, sr, nch, t0 + pos / sr, n, buf)
+    local b = buf.table(1, n * nch)
+    local idx = 1
+    for _ = 1, n do
+      local fpk, fpow, fk = 0, 0, 0
+      rpos = (rpos + 1) % 12
+      for c = 1, nch do
+        local s = b[idx]; idx = idx + 1
+        -- K-weighting: shelf then high-pass (direct form I)
+        local y = sb0 * s + sb1 * x1[c] + sb2 * x2[c] - sa1 * y1[c] - sa2 * y2[c]
+        local z = y - 2 * y1[c] + y2[c] - ha1 * z1[c] - ha2 * z2[c]
+        x2[c] = x1[c]; x1[c] = s
+        y2[c] = y1[c]; y1[c] = y
+        z2[c] = z1[c]; z1[c] = z
+        fk = fk + z * z
+        -- true peak (only around loud samples, the rest can't produce the max)
+        if want_tp then
+          local r = ring[c]
+          r[rpos] = s
+          local mid = r[(rpos - 6) % 12]
+          if mid < 0 then mid = -mid end
+          if mid > 1e-6 and mid >= run_max * 0.5 then
+            for ph = 1, 4 do
+              local cf = (ph == 1 and C1) or (ph == 2 and C2) or (ph == 3 and C3) or C4
+              local v = 0
+              for k = 0, 11 do v = v + cf[k + 1] * r[(rpos - k) % 12] end
+              if v < 0 then v = -v end
+              if v > cur_tp then cur_tp = v end
+            end
+          end
+        end
+        if s < 0 then s = -s end
+        if s > fpk then fpk = s end
+        fpow = fpow + s * s
+      end
+      if fpk > run_max then run_max = fpk end
+      if fpk > cur_pk then cur_pk = fpk end
+      cur_pow = cur_pow + fpow * inv_nch
+      cur_k = cur_k + fk * kmul
+      in_hop = in_hop + 1
+      if in_hop >= hopN then
+        hpk[h], htp[h], hpow[h], hk[h], hcnt[h] = cur_pk, math.max(cur_tp, cur_pk), cur_pow, cur_k, in_hop
+        h = h + 1; in_hop, cur_pk, cur_tp, cur_pow, cur_k = 0, 0, 0, 0, 0
+      end
+    end
+    pos = pos + n
+  end
+  if in_hop > 0 then
+    hpk[h], htp[h], hpow[h], hk[h], hcnt[h] = cur_pk, math.max(cur_tp, cur_pk), cur_pow, cur_k, in_hop
+  else
+    h = h - 1
+  end
+  reaper.DestroyAudioAccessor(acc)
+
+  if tvol ~= 1 then reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", tvol) end
+  if env_chunk and env_active then reaper.SetEnvelopeStateChunk(env, env_chunk, false) end
+  reaper.PreventUIRefresh(-1)
+
+  local H = h
+  if H < 1 then return nil end
+  local tdb = to_db(tvol)
+  local tpow = tvol * tvol
+  local A = {
+    item = item, take = take, name = take_name(take), len = len, win = win, hop = hop, hopN = hopN, H = H,
+    t = {}, pk = {}, tp = {}, pw = {}, kp = {}, cnt = {}, act = {},
+    item_db = to_db(ivol), take_db = tdb,
+    env = (env_chunk and env_active) and env or nil,
+  }
+  -- "pre" values = raw take audio + take volume (what the tool's gains act on)
+  for i = 1, H do
+    A.t[i]   = t0 + (i - 1) * hop
+    A.pk[i]  = to_db(hpk[i]) + tdb
+    A.tp[i]  = to_db(htp[i]) + tdb
+    A.pw[i]  = hpow[i] * tpow
+    A.kp[i]  = hk[i] * tpow
+    A.cnt[i] = hcnt[i]
+  end
+  return A
+end
+
+---------------------------------------------------------------------------------------------------
+-- Metrics from hops
+---------------------------------------------------------------------------------------------------
+local function prefix(A, key, g)
+  local Ps, Pc = { [0] = 0 }, { [0] = 0 }
+  local src = A[key]
+  for i = 1, A.H do
+    local v = src[i]
+    if g then v = v * 10 ^ (g[i] / 10) end
+    Ps[i] = Ps[i - 1] + v
+    Pc[i] = Pc[i - 1] + A.cnt[i]
+  end
+  return Ps, Pc
+end
+
+-- centered windows of n hops (clamped to the item), dB values.
+-- pad = nominal window length in samples: items shorter than the window are padded with silence (like REAPER)
+local function win_series(Ps, Pc, H, n, offset, pad)
+  local out = {}
+  local a = math.floor((n - 1) / 2)
+  for i = 1, H do
+    local lo, hi = i - a, i - a + n - 1
+    if lo < 1 then hi = hi + (1 - lo); lo = 1 end
+    if hi > H then lo = lo - (hi - H); hi = H end
+    if lo < 1 then lo = 1 end
+    local s, c = Ps[hi] - Ps[lo - 1], Pc[hi] - Pc[lo - 1]
+    if pad and c < pad then c = pad end
+    out[i] = (s > 0 and c > 0) and (offset + 10 * log10(s / c)) or -200
+  end
+  return out
+end
+
+local function integrated(Ps, Pc, H, hop, hopN)
+  local nb = math.max(1, round(0.4 / hop))
+  local st = math.max(1, round(0.1 / hop))
+  local blocks = {}
+  if H < nb then
+    -- shorter than one 400 ms block: single block padded with silence
+    if Ps[H] > 0 then blocks[1] = Ps[H] / math.max(Pc[H], nb * hopN) end
+  else
+    for s = 1, H - nb + 1, st do
+      local e = s + nb - 1
+      local c = Pc[e] - Pc[s - 1]
+      if c > 0 then
+        local m = (Ps[e] - Ps[s - 1]) / c
+        if m > 0 and -0.691 + 10 * log10(m) > -70 then blocks[#blocks + 1] = m end
+      end
+    end
+  end
+  if #blocks == 0 then return -200 end
+  local sum = 0
+  for _, m in ipairs(blocks) do sum = sum + m end
+  local gate = -0.691 + 10 * log10(sum / #blocks) - 10
+  local s2, n2 = 0, 0
+  for _, m in ipairs(blocks) do
+    if -0.691 + 10 * log10(m) > gate then s2 = s2 + m; n2 = n2 + 1 end
+  end
+  if n2 == 0 then return -200 end
+  return -0.691 + 10 * log10(s2 / n2)
+end
+
+local function n_hops(A, seconds) return math.max(1, round(seconds / A.hop)) end
+local function n_win(A) return math.max(2, n_hops(A, A.win)) end -- hops in one "Window"
+
+-- per-hop series used to place dips
+local function loud_series(A, ltype, g)
+  if ltype == "rms" then
+    local Ps, Pc = prefix(A, "pw", g)
+    return win_series(Ps, Pc, A.H, n_win(A), 0)
+  end
+  local Ps, Pc = prefix(A, "kp", g)
+  local n = (ltype == "lufs_s") and n_hops(A, 3.0) or n_hops(A, 0.4)
+  return win_series(Ps, Pc, A.H, n, -0.691, n * A.hopN)
+end
+
+-- all metrics; g = per-hop gain (dB) for power, gp = per-hop gain for peaks
+local function measure(A, g, gp)
+  local M = { pk = -200, tp = -200 }
+  for i = 1, A.H do
+    local add = gp and gp[i] or 0
+    if A.pk[i] + add > M.pk then M.pk = A.pk[i] + add end
+    if A.tp[i] + add > M.tp then M.tp = A.tp[i] + add end
+  end
+  local Pp, Pcp = prefix(A, "pw", g)
+  local rms = win_series(Pp, Pcp, A.H, n_win(A), 0)
+  M.rms = -200
+  for i = 1, A.H do if A.act[i] and rms[i] > M.rms then M.rms = rms[i] end end
+  local Pk, Pck = prefix(A, "kp", g)
+  local nm, ns = n_hops(A, 0.4), n_hops(A, 3.0)
+  local mom = win_series(Pk, Pck, A.H, nm, -0.691, nm * A.hopN)
+  local sht = win_series(Pk, Pck, A.H, ns, -0.691, ns * A.hopN)
+  M.lufs_m, M.lufs_s = -200, -200
+  for i = 1, A.H do
+    if mom[i] > M.lufs_m then M.lufs_m = mom[i] end
+    if sht[i] > M.lufs_s then M.lufs_s = sht[i] end
+  end
+  M.lufs_i = integrated(Pk, Pck, A.H, A.hop, A.hopN)
+  M.sample, M["true"] = M.pk, M.tp
+  return M
+end
+
+-- a hop is "active" when the RMS over the Window around it is above the gate
+local function set_activity(A, gate)
+  local Ps, Pc = prefix(A, "pw")
+  local L = win_series(Ps, Pc, A.H, n_win(A), 0)
+  for i = 1, A.H do A.act[i] = L[i] > gate end
+end
+
+-- current gains (item volume + take envelope) per hop, for QC
+local function current_gains(A)
+  local g = {}
+  local mode = A.env and reaper.GetEnvelopeScalingMode(A.env) or 0
+  for i = 1, A.H do
+    local v = A.item_db
+    if A.env then
+      local _, ev = reaper.Envelope_Evaluate(A.env, A.t[i] + A.hop * 0.5, 0, 0)
+      v = v + to_db(reaper.ScaleFromEnvelopeMode(mode, ev))
+    end
+    g[i] = v
+  end
+  return g
+end
+
+---------------------------------------------------------------------------------------------------
+-- Leveling plan
+---------------------------------------------------------------------------------------------------
+local ENV_MAX_DB = 6.0 -- take volume envelope can't boost much more than this
+local TP_MARGIN  = 0.1 -- safety margin under true peak limits (meters differ by a few hundredths of dB)
+
+local function percentile(vals, p)
+  local c = {}
+  for i = 1, #vals do c[i] = vals[i] end
+  table.sort(c)
+  return c[clamp(math.ceil(#c * p / 100), 1, #c)]
+end
+
+-- gain (dB) at time t for a list of points (linear interpolation, approximation of the curve)
+local function gain_at(pts, t)
+  local n = #pts
+  if n == 0 then return 0 end
+  if t <= pts[1].t then return pts[1].db end
+  for i = 1, n - 1 do
+    local a, b = pts[i], pts[i + 1]
+    if t <= b.t then
+      if b.t - a.t < 1e-9 then return a.db end
+      return a.db + (b.db - a.db) * (t - a.t) / (b.t - a.t)
+    end
+  end
+  return pts[n].db
+end
+
+-- same as gain_at, for increasing t (keeps its position: linear time over a whole item)
+local function gain_reader(pts)
+  local n, k = #pts, 1
+  return function(t)
+    if n == 0 then return 0 end
+    if t <= pts[1].t then return pts[1].db end
+    while k < n and pts[k + 1].t < t do k = k + 1 end
+    if k >= n then return pts[n].db end
+    local a, b = pts[k], pts[k + 1]
+    if b.t - a.t < 1e-9 then return b.db end
+    return a.db + (b.db - a.db) * (t - a.t) / (b.t - a.t)
+  end
+end
+
+local function hop_gains(A, item_db, pts)
+  local g, gp = {}, {}
+  if #pts == 0 then
+    for i = 1, A.H do g[i], gp[i] = item_db, item_db end
+    return g, gp
+  end
+  local rd = gain_reader(pts)
+  local prev = rd(A.t[1])
+  for i = 1, A.H do
+    local t = A.t[i]
+    local mid = rd(t + A.hop * 0.5)
+    local e = rd(t + A.hop)
+    g[i]  = item_db + mid
+    gp[i] = item_db + math.max(prev, mid, e) -- peaks: loudest gain over the hop
+    prev = e
+  end
+  return g, gp
+end
+
+-- Smooth peaks: short dips on the 5 ms blocks whose peak sticks out of the local RMS (Window) by more
+-- than smooth_crest, like a fast gentle compressor. Applies the dips to A (so leveling works on the
+-- smoothed signal) and returns them as envelope points (dB, relative).
+local function smooth_peaks(A, prm)
+  local P = (prm.peak_type == "true") and A.tp or A.pk
+  local Ps, Pc = prefix(A, "pw")
+  local L = win_series(Ps, Pc, A.H, n_win(A), 0)
+  local crest, amt, mx = prm.smooth_crest, clamp(prm.smooth_amount, 0, 100) / 100, math.abs(prm.smooth_max)
+  local ramp = math.max(0.0005, prm.smooth_ramp / 1000)
+  local regions, cur = {}, nil
+  for i = 1, A.H do
+    local r = 0
+    if A.act[i] then
+      local over = P[i] - L[i] - crest
+      if over > 0 then r = -math.min(over * amt, mx) end
+    end
+    if r < -0.05 then
+      local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
+      if cur and s - cur.e <= 2 * ramp then
+        cur.e = e; cur.d = math.min(cur.d, r)
+      else
+        cur = { s = s, e = e, d = r }
+        regions[#regions + 1] = cur
+      end
+    end
+  end
+  if #regions == 0 then return nil, 0 end
+  local pts = {}
+  local function add(t, d)
+    t = clamp(t, 0, A.len)
+    if #pts > 0 and t <= pts[#pts].t + 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+    pts[#pts + 1] = { t = t, db = d, shape = 0, tension = 0 }
+  end
+  for _, rg in ipairs(regions) do
+    add(rg.s - ramp, 0); add(rg.s, rg.d); add(rg.e, rg.d); add(rg.e + ramp, 0)
+  end
+  -- apply to the analysis data
+  local g, gp = hop_gains(A, 0, pts)
+  for i = 1, A.H do
+    A.pk[i] = A.pk[i] + gp[i]
+    A.tp[i] = A.tp[i] + gp[i]
+    local m = 10 ^ (g[i] / 10)
+    A.pw[i] = A.pw[i] * m
+    A.kp[i] = A.kp[i] * m
+  end
+  return pts, #regions
+end
+
+-- sum of two envelopes (main moves + peak smoothing). Main point shapes are kept where the smoothing is flat.
+local function combine_points(mp, tp, len)
+  if not tp or #tp == 0 then return mp end
+  local times, seen = {}, {}
+  local function addt(t)
+    t = clamp(t, 0, len)
+    local k = math.floor(t * 1e6 + 0.5)
+    if not seen[k] then seen[k] = true; times[#times + 1] = t end
+  end
+  addt(0); addt(len)
+  for _, p in ipairs(mp) do addt(p.t) end
+  for _, p in ipairs(tp) do addt(p.t) end
+  table.sort(times)
+  local main_at = {}
+  for _, p in ipairs(mp) do main_at[math.floor(p.t * 1e6 + 0.5)] = p end
+  local out = {}
+  for k, t in ipairs(times) do
+    local sm = gain_at(tp, t)
+    local v = gain_at(mp, t) + sm
+    local src = main_at[math.floor(t * 1e6 + 0.5)]
+    local tn = times[k + 1]
+    local flat = math.abs(sm) < 1e-6 and (not tn or math.abs(gain_at(tp, tn)) < 1e-6)
+    if src and flat then
+      out[#out + 1] = { t = t, db = v, shape = src.shape, tension = src.tension }
+    else
+      out[#out + 1] = { t = t, db = v, shape = 0, tension = 0 }
+    end
+  end
+  return out
+end
+
+-- kind = "peak" | "loud"
+local function plan_item(A, kind, mode, prm, oth)
+  set_activity(A, oth.gate_db)
+  local any = false
+  for i = 1, A.H do if A.act[i] then any = true break end end
+  if not any then return { skip = "silent (below gate)" } end
+
+  local ptype = prm.peak_type
+  local pser  = (ptype == "true") and A.tp or A.pk
+  local ltype, ltarget, is_long = effective_loud(prm, A.len)
+  local mtype, target
+  if kind == "peak" then mtype, target = ptype, prm.peak else mtype, target = ltype, ltarget end
+  if kind == "peak" and ptype == "true" then target = target - TP_MARGIN end
+
+  local limit = oth.ceiling
+  if kind == "peak" or oth.rms_keeps_peak then limit = math.min(limit, prm.peak) end
+  if ptype == "true" then limit = limit - TP_MARGIN end
+
+  local pre = measure(A, nil, nil) -- original values, for the report
+
+  -- 1) gentle peak smoothing first (like a fast compressor before the chain); the rest works on the smoothed signal
+  local smooth_pts, smooth_n = nil, 0
+  if prm.smooth and mode ~= MODE_ITEM then smooth_pts, smooth_n = smooth_peaks(A, prm) end
+  local cur = smooth_pts and measure(A, nil, nil) or pre
+  local maxP = cur[ptype]
+  local Mpre = cur[mtype]
+
+  -- per-hop series used to detect what's over
+  local sser, thr
+  if kind == "peak" then
+    sser, thr = pser, target
+  elseif ltype == "lufs_i" then
+    sser, thr = loud_series(A, "lufs_m"), target + oth.i_dip_above
+  else
+    sser, thr = loud_series(A, ltype), target
+  end
+
+  local cap = oth.max_boost
+  if mode == MODE_ENV then cap = math.min(cap, ENV_MAX_DB) end
+
+  local base
+  if mode == MODE_ITEM or (kind == "loud" and ltype == "lufs_i") then
+    base = target - Mpre
+  else
+    local act = {}
+    for i = 1, A.H do if A.act[i] then act[#act + 1] = sser[i] end end
+    base = target - percentile(act, clamp(oth.percentile, 1, 100))
+  end
+  if mode == MODE_ITEM then base = math.min(base, limit - maxP) end
+  base = math.min(base, cap)
+
+  local ten   = clamp(prm.tension, 0, 1)
+  local ramp  = (oth.ramp_ms / 1000) * (1 - 0.8 * ten)
+  local gap   = math.max(0, prm.cycles) * A.win
+  local shape = ten > 0.001 and 5 or 0
+
+  -- Ride: relative gain per hop bringing each syllable toward the file's median level
+  local ride = prm.ride and mode ~= MODE_ITEM
+  local ride_rel
+  if ride then
+    local Ps, Pc = prefix(A, "kp")
+    local R = win_series(Ps, Pc, A.H, math.max(2, n_hops(A, math.max(A.win, 0.1))), -0.691)
+    local act = {}
+    for i = 1, A.H do if A.act[i] then act[#act + 1] = R[i] end end
+    local ref = percentile(act, 50)
+    local rng, amt = math.max(0, prm.ride_range), clamp(prm.ride_amount, 0, 100) / 100
+    local mcut, mboost = math.abs(prm.ride_cut), math.min(math.abs(prm.ride_boost), ENV_MAX_DB)
+    ride_rel = {}
+    for i = 1, A.H do
+      local d = 0
+      if A.act[i] then
+        d = ref - R[i]
+        if d > rng then d = d - rng elseif d < -rng then d = d + rng else d = 0 end
+        d = clamp(d * amt, -mcut, mboost)
+      end
+      ride_rel[i] = d
+    end
+  end
+
+  local function build_ride(b)
+    local item_db, env_base
+    if mode == MODE_ENV then item_db, env_base = 0, b else item_db, env_base = b, 0 end
+    -- wanted relative gain per hop: ride, capped by the peak limit and the envelope range
+    local want, capv = {}, {}
+    for i = 1, A.H do
+      local c = limit - (pser[i] + b)
+      if env_base + c > ENV_MAX_DB then c = ENV_MAX_DB - env_base end
+      capv[i] = c
+      want[i] = math.min(ride_rel[i], c)
+    end
+    -- segments of similar gain
+    local step = math.max(0.25, oth.tolerance)
+    local segs, cur = {}, nil
+    for i = 1, A.H do
+      local w = want[i]
+      if cur and math.abs(w - cur.sum / cur.n) <= step then
+        cur.e, cur.n, cur.sum = i, cur.n + 1, cur.sum + w
+        if capv[i] < cur.cap then cur.cap = capv[i] end
+      else
+        cur = { s = i, e = i, n = 1, sum = w, cap = capv[i] }
+        segs[#segs + 1] = cur
+      end
+    end
+    local function val(sg) return math.min(sg.sum / sg.n, sg.cap) end
+    -- Cycles: segments shorter than Cycles x Window are merged into their closest neighbour
+    local min_hops = math.max(1, round(math.max(0, prm.cycles) * A.win / A.hop))
+    while #segs > 1 do
+      local best, bi = nil, nil
+      for k, sg in ipairs(segs) do
+        if sg.n < min_hops and (not best or sg.n < best.n) then best, bi = sg, k end
+      end
+      if not best then break end
+      local left, right = segs[bi - 1], segs[bi + 1]
+      local into
+      if left and right then
+        into = (math.abs(val(left) - val(best)) <= math.abs(val(right) - val(best))) and bi - 1 or bi + 1
+      else
+        into = left and bi - 1 or bi + 1
+      end
+      local t = segs[into]
+      t.s, t.e = math.min(t.s, best.s), math.max(t.e, best.e)
+      t.n, t.sum, t.cap = t.n + best.n, t.sum + best.sum, math.min(t.cap, best.cap)
+      table.remove(segs, bi)
+    end
+    -- final values, joined when equal
+    local fin = {}
+    for _, sg in ipairs(segs) do
+      local v = math.floor(val(sg) * 10) / 10 -- round down: never above the peak cap
+      if math.abs(v) < oth.tolerance * 0.5 and sg.cap >= 0 then v = 0 end
+      local last = fin[#fin]
+      if last and math.abs(last.v - v) < 0.05 then last.e = sg.e else fin[#fin + 1] = { s = sg.s, e = sg.e, v = v } end
+    end
+    local moving = 0
+    for _, sg in ipairs(fin) do if sg.v ~= 0 then moving = moving + 1 end end
+
+    local pts = {}
+    if mode == MODE_ENV or moving > 0 then
+      local len = A.len
+      local function add(t, d, sh, tn)
+        t = clamp(t, 0, len)
+        if #pts > 0 and math.abs(pts[#pts].t - t) < 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+        pts[#pts + 1] = { t = t, db = d, shape = sh or 0, tension = tn or 0 }
+      end
+      add(0, env_base + fin[1].v)
+      for k = 2, #fin do
+        local a, c = fin[k - 1], fin[k]
+        local tb = A.t[c.s]
+        if c.v < a.v then -- going down: be down when the louder part starts
+          local r = math.min(ramp, (tb - A.t[a.s]) * 0.5)
+          add(tb - r, env_base + a.v, shape, ten); add(tb, env_base + c.v)
+        else              -- going up: start rising when the louder part ends
+          local r = math.min(ramp, (math.min(A.t[c.e] + A.hop, len) - tb) * 0.5)
+          add(tb, env_base + a.v, shape, -ten); add(tb + r, env_base + c.v)
+        end
+      end
+      if pts[#pts].t < len - 0.0005 then add(len, env_base + fin[#fin].v) end
+    end
+    local g, gp = hop_gains(A, item_db, pts)
+    return { item_db = item_db, points = pts, dips = moving, post = measure(A, g, gp) }
+  end
+
+  local function build(b)
+    if ride then return build_ride(b) end
+    local regions = {}
+    if mode ~= MODE_ITEM then
+      local cur
+      for i = 1, A.H do
+        -- peak limit: always enforced; loudness overs: only beyond Tolerance
+        local pneed = limit - (pser[i] + b)
+        local lneed = math.huge
+        if A.act[i] or kind == "peak" then lneed = thr - (sser[i] + b) end
+        local need = math.min(pneed, lneed)
+        if pneed < 0 or lneed < -oth.tolerance then
+          local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
+          if cur and s <= cur.e + 1e-9 then
+            cur.e = math.max(cur.e, e); cur.need = math.min(cur.need, need)
+          else
+            cur = { s = s, e = e, need = need }
+            regions[#regions + 1] = cur
+          end
+        end
+      end
+      -- Cycles: merge dips closer than Cycles x Window. Tension: ramp length / curve.
+      local merged = {}
+      for _, r in ipairs(regions) do
+        local last = merged[#merged]
+        if last and (r.s - last.e <= gap or r.s - ramp <= last.e + ramp) then
+          last.e = math.max(last.e, r.e); last.need = math.min(last.need, r.need)
+        else
+          merged[#merged + 1] = { s = r.s, e = r.e, need = r.need }
+        end
+      end
+      regions = merged
+    end
+
+    local item_db, env_base
+    if mode == MODE_ENV then item_db, env_base = 0, b else item_db, env_base = b, 0 end
+
+    local pts = {}
+    if mode == MODE_ENV or (mode == MODE_BOTH and #regions > 0) then
+      local len = A.len
+      local function add(t, d, sh, tn)
+        t = clamp(t, 0, len)
+        if #pts > 0 and math.abs(pts[#pts].t - t) < 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+        pts[#pts + 1] = { t = t, db = d, shape = sh or 0, tension = tn or 0 }
+      end
+      if #regions == 0 or regions[1].s - ramp > 0.0005 then add(0, env_base) end
+      for _, r in ipairs(regions) do
+        local v = env_base + r.need
+        if r.s - ramp > 0.0005 then add(r.s - ramp, env_base, shape, ten); add(r.s, v)
+        else add(0, v) end
+        if r.e + ramp < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + ramp, env_base)
+        else add(len, v) end
+      end
+      if pts[#pts].t < len - 0.0005 then add(len, env_base) end
+    end
+    local g, gp = hop_gains(A, item_db, pts)
+    return { item_db = item_db, points = pts, dips = #regions, post = measure(A, g, gp) }
+  end
+
+  local plan = build(base)
+  if mode ~= MODE_ITEM then
+    -- refine the overall gain so the measured metric lands on target
+    for _ = 1, 8 do
+      local d = target - plan.post[mtype]
+      if math.abs(d) < 0.05 then break end
+      local nb = math.min(base + d, cap)
+      if math.abs(nb - base) < 0.01 then break end
+      local np = build(nb)
+      -- raising the gain only helps if the metric follows; when the peak limit eats the extra gain
+      -- (too much crest factor for the spec), keep the previous plan instead of pumping the quiet parts
+      if nb > base and (np.post[mtype] - plan.post[mtype]) < 0.5 * (nb - base) then break end
+      base, plan = nb, np
+    end
+  end
+  -- add the peak smoothing dips to the envelope
+  if smooth_pts then plan.points = combine_points(plan.points, smooth_pts, A.len) end
+  plan.smooth_n = smooth_n
+  -- Both mode: a gain the envelope applies to the whole file belongs to the item volume.
+  -- Shift so the envelope's highest point is 0 dB (envelope = relative moves only), drop it if flat.
+  -- Same sound, but no more "+12 dB item / -16 dB envelope".
+  if mode == MODE_BOTH and #plan.points > 0 then
+    local top = -math.huge
+    for _, pt in ipairs(plan.points) do if pt.db > top then top = pt.db end end
+    if math.abs(top) > 0.005 then
+      plan.item_db = plan.item_db + top
+      for _, pt in ipairs(plan.points) do pt.db = pt.db - top end
+    end
+    local flat = true
+    for _, pt in ipairs(plan.points) do if math.abs(pt.db) > 0.01 then flat = false break end end
+    if flat then plan.points, plan.dips = {}, 0 end
+  end
+  plan.clamped = (target - plan.post[mtype]) > 0.5
+  plan.padded = is_padded(ltype, A.len)
+  plan.target, plan.limit, plan.mtype = target, limit, mtype
+  plan.preP, plan.preL = pre[ptype], pre[ltype]
+  plan.postP, plan.postL = plan.post[ptype], plan.post[ltype]
+  plan.ltype, plan.is_long = ltype, is_long
+  return plan
+end
+
+---------------------------------------------------------------------------------------------------
+-- Apply (single undo block)
+---------------------------------------------------------------------------------------------------
+local function ensure_volume_envelopes(items)
+  local need = {}
+  for _, it in ipairs(items) do
+    local take = reaper.GetActiveTake(it)
+    if take and not reaper.GetTakeEnvelopeByName(take, "Volume") then need[#need + 1] = it end
+  end
+  if #need == 0 then return end
+  local prev = {}
+  for i = 0, reaper.CountSelectedMediaItems(0) - 1 do prev[#prev + 1] = reaper.GetSelectedMediaItem(0, i) end
+  reaper.Main_OnCommand(40289, 0) -- unselect all items
+  for _, it in ipairs(need) do reaper.SetMediaItemSelected(it, true) end
+  reaper.Main_OnCommand(40693, 0) -- Take: Toggle take volume envelope
+  reaper.Main_OnCommand(40289, 0)
+  for _, it in ipairs(prev) do
+    if reaper.ValidatePtr2(0, it, "MediaItem*") then reaper.SetMediaItemSelected(it, true) end
+  end
+end
+
+-- an existing envelope may be bypassed / hidden: the points would then be written but not played
+local function activate_envelope(env)
+  local ok, ch = reaper.GetEnvelopeStateChunk(env, "", false)
+  if not ok then return end
+  local nch = ch:gsub("\nACT 0", "\nACT 1", 1):gsub("\nVIS 0", "\nVIS 1", 1)
+  if nch ~= ch then reaper.SetEnvelopeStateChunk(env, nch, false) end
+end
+
+local function apply_plans(plans, kind, mode, set_name, proj)
+  reaper.Undo_BeginBlock()
+  reaper.PreventUIRefresh(1)
+
+  local need_env = {}
+  for _, p in ipairs(plans) do if #p.points > 0 then need_env[#need_env + 1] = p.A.item end end
+  ensure_volume_envelopes(need_env)
+
+  for _, p in ipairs(plans) do
+    local item, take = p.A.item, p.A.take
+    if reaper.ValidatePtr2(0, item, "MediaItem*") then
+      reaper.SetMediaItemInfo_Value(item, "D_VOL", to_amp(p.item_db))
+      local env = reaper.GetTakeEnvelopeByName(take, "Volume")
+      if env then
+        reaper.DeleteEnvelopePointRange(env, -1, p.A.len + 1)
+        if #p.points > 0 then
+          local sm = reaper.GetEnvelopeScalingMode(env)
+          for _, pt in ipairs(p.points) do
+            reaper.InsertEnvelopePoint(env, pt.t, reaper.ScaleToEnvelopeMode(sm, to_amp(pt.db)), pt.shape, pt.tension, false, true)
+          end
+          reaper.Envelope_SortPoints(env)
+          activate_envelope(env)
+        end
+      end
+      reaper.GetSetMediaItemInfo_String(item, "P_EXT:" .. EXT,
+        string.format("%s|%s|%s|%s", set_name, proj, kind, MODES[mode]), true)
+      reaper.UpdateItemInProject(item)
+    end
+  end
+
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock(string.format("%s: level %s (%s / %s, %d items)", SCRIPT_NAME,
+    kind == "peak" and "peaks" or "loudness", set_name, proj, #plans), -1)
+end
+
+-- removes the take volume envelope of the active take from the item chunk (there is no API to delete
+-- an envelope; emptying it would leave a 1-point envelope behind)
+local function remove_take_volume_envelope(item)
+  local ok, ch = reaper.GetItemStateChunk(item, "", false)
+  if not ok then return false end
+  local active = math.floor(reaper.GetMediaItemInfo_Value(item, "I_CURTAKE"))
+  local out, depth, take_i, skip, removed = {}, 0, 0, 0, false
+  for line in ch:gmatch("[^\r\n]+") do
+    local l = line:match("^%s*(.-)%s*$")
+    if skip > 0 then
+      if l:sub(1, 1) == "<" then skip = skip + 1 elseif l == ">" then skip = skip - 1 end
+    else
+      if depth == 1 and (l == "TAKE" or l:match("^TAKE%s")) then take_i = take_i + 1 end
+      if depth == 1 and take_i == active and (l == "<VOLENV" or l:match("^<VOLENV%s")) then
+        skip, removed = 1, true
+      else
+        out[#out + 1] = line
+        if l:sub(1, 1) == "<" then depth = depth + 1 elseif l == ">" then depth = depth - 1 end
+      end
+    end
+  end
+  if removed then reaper.SetItemStateChunk(item, table.concat(out, "\n"), false) end
+  return removed
+end
+
+-- Reset: item volume back to 0 dB, take volume envelope removed, "leveled" mark cleared
+local function reset_selected_items()
+  local items = get_selected_audio_items()
+  if #items == 0 then S.status = "No audio item selected."; return end
+  reaper.Undo_BeginBlock()
+  reaper.PreventUIRefresh(1)
+  local envs = 0
+  for _, it in ipairs(items) do
+    reaper.SetMediaItemInfo_Value(it, "D_VOL", 1)
+    reaper.GetSetMediaItemInfo_String(it, "P_EXT:" .. EXT, "", true)
+    if remove_take_volume_envelope(it) then envs = envs + 1 end
+    reaper.UpdateItemInProject(it)
+  end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock(SCRIPT_NAME .. ": reset items", -1)
+  S.status = string.format("Reset %d items: item volume 0 dB, %d volume envelopes removed.", #items, envs)
+end
+
+---------------------------------------------------------------------------------------------------
+-- QC status
+---------------------------------------------------------------------------------------------------
+local function row_status(r, prm)
+  if r.skip then return "SKIP", 0x999999FF end
+  if r.loud == nil or r.loud <= -150 then return "SILENT", 0x999999FF end
+  local _, target = effective_loud(prm, r.len or 0)
+  r.target = target
+  if r.peak > prm.peak + 0.05 then return "PEAK OVER", 0xFF6060FF end
+  local d = r.loud - target
+  if d > prm.hi + 0.05 then return "LOUD", 0xFFA040FF end
+  if d < prm.lo - 0.05 then return "QUIET", 0x60A0FFFF end
+  return "OK", 0x60D060FF
+end
+
+---------------------------------------------------------------------------------------------------
+-- Background jobs (analysis runs over several defer cycles so the UI stays responsive / cancellable)
+---------------------------------------------------------------------------------------------------
+local function start_job(kind, sub)
+  if S.job then return end
+  local items = get_selected_audio_items()
+  if #items == 0 then S.status = "No audio item selected."; return end
+  local skipped = 0
+  if kind == "level" and not S.relevel then
+    local keep = {}
+    for _, it in ipairs(items) do if is_leveled(it) then skipped = skipped + 1 else keep[#keep + 1] = it end end
+    items = keep
+    if #items == 0 then S.status = string.format("All %d items are already leveled (tick 'Re-level Items').", skipped); return end
+  end
+  S.job = {
+    kind = kind, sub = sub, items = items, i = 1, t_start = reaper.time_precise(),
+    prm = deep_copy(cur_params()), oth = deep_copy(S.specs.other), mode = S.mode,
+    set_name = S.set_name, proj = S.proj,
+    rows = {}, plans = {}, skipped = skipped, silent = 0,
+  }
+  S.status = ""
+end
+
+local function finish_job(cancelled)
+  local J = S.job
+  S.job = nil
+  local dt = reaper.time_precise() - J.t_start
+  S.results_id = S.results_id + 1
+  local res = { kind = J.kind, sub = J.sub, rows = J.rows, prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id }
+  if cancelled then
+    S.status = string.format("Cancelled after %d / %d items. Nothing was changed.", J.i - 1, #J.items)
+    if J.kind ~= "level" then S.results = res end
+    return
+  end
+  if J.kind == "level" then
+    if #J.plans > 0 then apply_plans(J.plans, J.sub, J.mode, J.set_name, J.proj) end
+    S.status = string.format("Leveled %d items (%s, %s / %s, mode %s) in %.1f s.%s%s",
+      #J.plans, J.sub == "peak" and "peaks" or "loudness", J.set_name, J.proj, MODES[J.mode], dt,
+      J.skipped > 0 and string.format(" %d already leveled (skipped).", J.skipped) or "",
+      J.silent > 0 and string.format(" %d silent (skipped).", J.silent) or "")
+  else
+    local ok = 0
+    for _, r in ipairs(J.rows) do if row_status(r, J.prm) == "OK" then ok = ok + 1 end end
+    S.status = string.format("Analyzed %d items in %.1f s: %d in spec, %d out of spec / silent.", #J.rows, dt, ok, #J.rows - ok)
+  end
+  S.results = res
+end
+
+local function step_job()
+  local J = S.job
+  if not J then return end
+  local t_end = reaper.time_precise() + 0.035
+  local want_tp = (J.kind == "analyze") or J.prm.peak_type == "true"
+  while J.i <= #J.items and reaper.time_precise() < t_end do
+    local item = J.items[J.i]
+    J.i = J.i + 1
+    if reaper.ValidatePtr2(0, item, "MediaItem*") then
+      local A = analyze_item(item, J.prm.window, want_tp, J.oth.mono_dual)
+      if A then
+        if J.kind == "level" then
+          local plan = plan_item(A, J.sub, J.mode, J.prm, J.oth)
+          if plan.skip then
+            J.silent = J.silent + 1
+            J.rows[#J.rows + 1] = { item = item, name = A.name, skip = plan.skip }
+          else
+            plan.A = A
+            J.plans[#J.plans + 1] = plan
+            J.rows[#J.rows + 1] = {
+              item = item, name = A.name, preP = plan.preP, preL = plan.preL, ltype = plan.ltype,
+              gain = plan.item_db, dips = plan.dips, postP = plan.postP, postL = plan.postL,
+              clamped = plan.clamped, is_long = plan.is_long, padded = plan.padded,
+              len = A.len, target = plan.target, limit = plan.limit, mtype = plan.mtype, smooth_n = plan.smooth_n,
+            }
+          end
+        else
+          set_activity(A, J.oth.gate_db)
+          local g = current_gains(A)
+          local M = measure(A, g, g)
+          local lt = effective_loud(J.prm, A.len)
+          J.rows[#J.rows + 1] = {
+            item = item, name = A.name, len = A.len, M = M,
+            peak = M[J.prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
+            leveled = is_leveled(item),
+          }
+        end
+      end
+    end
+  end
+  if J.i > #J.items then finish_job(false) end
+end
+
+local function select_out_of_spec()
+  if not S.results or S.results.kind ~= "analyze" then return end
+  local list = {}
+  for _, r in ipairs(S.results.rows) do
+    local st = row_status(r, S.results.prm)
+    if st ~= "OK" and st ~= "SILENT" then list[#list + 1] = r.item end
+  end
+  select_only(list)
+  S.status = string.format("%d out-of-spec items selected.", #list)
+end
+
+---------------------------------------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------------------------------------
+ctx = ImGui.CreateContext(SCRIPT_NAME)
+
+local specs_dirty = false
+local function mark_dirty() specs_dirty = true end
+local function flush_specs()
+  if specs_dirty then save_specs(S.specs); specs_dirty = false end
+end
+
+local function input_num(label, v, fmt, tip_key, step, width)
+  ImGui.SetNextItemWidth(ctx, width or -1)
+  local ch, nv = ImGui.InputDouble(ctx, label, v, step or 0, step and step * 5 or 0, fmt)
+  long_tip(tip_key)
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then flush_specs() end
+  if ch then mark_dirty(); return nv end
+  return v
+end
+
+local function type_combo(id, list, cur, tip_key)
+  local info = type_info(list, cur)
+  ImGui.SetNextItemWidth(ctx, -1)
+  local nv = cur
+  if ImGui.BeginCombo(ctx, id, info.label) then
+    for _, t in ipairs(list) do
+      if ImGui.Selectable(ctx, t.label, t.id == cur) then nv = t.id end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  long_tip(tip_key)
+  if nv ~= cur then mark_dirty(); specs_dirty = false; save_specs(S.specs) end
+  return nv
+end
+
+local function label(txt, tip_key)
+  ImGui.AlignTextToFramePadding(ctx)
+  ImGui.Text(ctx, txt)
+  long_tip(tip_key)
+end
+local function label_cell(txt, tip_key)
+  ImGui.TableNextColumn(ctx)
+  label(txt, tip_key)
+end
+
+local HELP = [[
+WORKFLOW
+ 1. Select the items of the session (or a whole marker / region).
+ 2. Pick the Spec preset and the category: its values are loaded from the spec file.
+    If the category has "Name match" terms they fill Custom Search automatically.
+ 3. Press Filter Takes: every selected item whose take name doesn't match is unselected.
+ 4. Pick the Mode and press Level Peaks or Level Loudness. One undo point for the whole batch.
+ 5. Analyze Max / Analyze Full to QC the result against the category's range, click a row
+    to jump to the item, 'Select out-of-spec' to grab everything that needs a manual touch.
+
+PRESETS & CATEGORIES
+ More menu: new / duplicate / rename / delete preset.
+ Right-click in the category list: add, duplicate, rename, move, delete.
+ Everything is saved in DM_DialogueLeveler_Specs.toml next to the script (human editable).
+
+Hover any label or field for about a second to get a detailed explanation.
+
+NOTES
+ * The tool owns the item volume and the take volume envelope: leveling resets both.
+   Take volume, take FX and item fades are left untouched (take volume is accounted for).
+ * 'Re-level Items' unticked = items already leveled by the tool are skipped.
+ * Reset Items (or More > Reset selected items): item volume 0 dB + volume envelope removed.
+]]
+
+local function draw_menu()
+  if not ImGui.BeginMenuBar(ctx) then return end
+  if ImGui.BeginMenu(ctx, "More") then
+    if ImGui.MenuItem(ctx, "New preset...") then S.popup = "set_new"; S.edit_name = "New preset" end
+    if ImGui.MenuItem(ctx, "Duplicate preset...") then S.popup = "set_dup"; S.edit_name = S.set_name .. " copy" end
+    if ImGui.MenuItem(ctx, "Rename preset...") then S.popup = "set_rename"; S.edit_name = S.set_name end
+    if ImGui.MenuItem(ctx, "Delete preset '" .. S.set_name .. "'", nil, false, #S.specs.order > 1) then S.popup = "set_delete" end
+    ImGui.Separator(ctx)
+    if ImGui.MenuItem(ctx, "Save specs") then save_specs(S.specs); specs_dirty = false; S.status = "Specs saved." end
+    if ImGui.MenuItem(ctx, "Reload spec file") then
+      S.specs = load_specs(); validate_selection(); specs_dirty = false
+      S.status = spec_error and "Spec file NOT loaded (see the error above)." or "Specs reloaded."
+    end
+    if ImGui.MenuItem(ctx, "Open spec file") then
+      if not reaper.file_exists(SPEC_FILE) then save_specs(S.specs) end
+      if reaper.CF_ShellExecute then reaper.CF_ShellExecute(SPEC_FILE)
+      else os.execute('start "" "' .. SPEC_FILE .. '"') end
+    end
+    if ImGui.MenuItem(ctx, "Reset specs to defaults") then S.popup = "reset" end
+    ImGui.Separator(ctx)
+    if ImGui.MenuItem(ctx, "Reset selected items") then reset_selected_items() end
+    if ImGui.MenuItem(ctx, "Select items leveled by the tool (in selection)") then
+      local list = {}
+      for _, it in ipairs(get_selected_audio_items()) do if is_leveled(it) then list[#list + 1] = it end end
+      select_only(list); S.status = string.format("%d leveled items selected.", #list)
+    end
+    ImGui.EndMenu(ctx)
+  end
+  if ImGui.BeginMenu(ctx, "Dock") then
+    local docked = ImGui.IsWindowDocked(ctx)
+    if ImGui.MenuItem(ctx, docked and "Undock" or "Dock in REAPER docker") then S.dock_req = not docked end
+    ImGui.EndMenu(ctx)
+  end
+  if ImGui.BeginMenu(ctx, "Help") then
+    if ImGui.MenuItem(ctx, "How it works...") then S.popup = "help" end
+    ImGui.MenuItem(ctx, SCRIPT_NAME .. " v" .. VERSION, nil, false, false)
+    ImGui.EndMenu(ctx)
+  end
+  ImGui.EndMenuBar(ctx)
+end
+
+-- modal asking for a name. exists(name) -> true if taken. on_ok(name)
+local function name_modal(id, prompt, exists, on_ok)
+  if not ImGui.BeginPopupModal(ctx, id, true, ImGui.WindowFlags_AlwaysAutoResize) then return end
+  ImGui.Text(ctx, prompt)
+  if ImGui.IsWindowAppearing(ctx) then ImGui.SetKeyboardFocusHere(ctx) end
+  ImGui.SetNextItemWidth(ctx, 300)
+  local _, nm = ImGui.InputText(ctx, "##name", S.edit_name)
+  S.edit_name = nm
+  local trimmed = nm:match("^%s*(.-)%s*$")
+  local valid = trimmed ~= "" and not exists(trimmed)
+  if not valid and trimmed ~= "" then ImGui.TextColored(ctx, 0xFFA040FF, "This name already exists.") end
+  ImGui.BeginDisabled(ctx, not valid)
+  if ImGui.Button(ctx, "OK", 120) or (valid and ImGui.IsKeyPressed(ctx, ImGui.Key_Enter)) then
+    on_ok(trimmed); save_specs(S.specs); save_ui_state(); ImGui.CloseCurrentPopup(ctx)
+  end
+  ImGui.EndDisabled(ctx)
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Cancel", 120) then ImGui.CloseCurrentPopup(ctx) end
+  ImGui.EndPopup(ctx)
+end
+
+local function confirm_modal(id, text, on_ok)
+  if not ImGui.BeginPopupModal(ctx, id, true, ImGui.WindowFlags_AlwaysAutoResize) then return end
+  ImGui.Text(ctx, text)
+  if ImGui.Button(ctx, "OK", 120) then on_ok(); save_specs(S.specs); save_ui_state(); ImGui.CloseCurrentPopup(ctx) end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Cancel", 120) then ImGui.CloseCurrentPopup(ctx) end
+  ImGui.EndPopup(ctx)
+end
+
+local POPUP_IDS = {
+  help = "Help##dl", set_new = "New preset##dl", set_dup = "Duplicate preset##dl", set_rename = "Rename preset##dl",
+  set_delete = "Delete preset##dl", reset = "Reset specs##dl",
+  proj_add = "Add category##dl", proj_rename = "Rename category##dl", proj_dup = "Duplicate category##dl",
+  proj_delete = "Delete category##dl",
+}
+
+local function draw_popups()
+  if S.popup then
+    if POPUP_IDS[S.popup] then ImGui.OpenPopup(ctx, POPUP_IDS[S.popup]) end
+    S.popup = nil
+  end
+
+  ImGui.SetNextWindowSize(ctx, 640, 480, ImGui.Cond_FirstUseEver)
+  if ImGui.BeginPopupModal(ctx, POPUP_IDS.help, true) then
+    ImGui.Text(ctx, HELP)
+    if ImGui.Button(ctx, "Close", 120) then ImGui.CloseCurrentPopup(ctx) end
+    ImGui.EndPopup(ctx)
+  end
+
+  local function set_exists(n) return S.specs.sets[n] ~= nil end
+  name_modal(POPUP_IDS.set_new, "New preset name:", set_exists, function(n)
+    S.specs.sets[n] = { projections = { "Custom" }, params = { Custom = deep_copy(PARAM_DEFAULTS) } }
+    S.specs.order[#S.specs.order + 1] = n
+    S.set_name = n; validate_selection()
+  end)
+  name_modal(POPUP_IDS.set_dup, "Copy of '" .. S.set_name .. "', new name:", set_exists, function(n)
+    S.specs.sets[n] = deep_copy(cur_set())
+    S.specs.order[#S.specs.order + 1] = n
+    S.set_name = n
+  end)
+  name_modal(POPUP_IDS.set_rename, "Rename preset '" .. S.set_name .. "' to:", set_exists, function(n)
+    S.specs.sets[n] = S.specs.sets[S.set_name]; S.specs.sets[S.set_name] = nil
+    for i, x in ipairs(S.specs.order) do if x == S.set_name then S.specs.order[i] = n end end
+    S.set_name = n
+  end)
+  confirm_modal(POPUP_IDS.set_delete, "Delete preset '" .. S.set_name .. "'?", function()
+    S.specs.sets[S.set_name] = nil
+    for i, n in ipairs(S.specs.order) do if n == S.set_name then table.remove(S.specs.order, i) break end end
+    S.set_name = S.specs.order[1]; validate_selection()
+  end)
+  confirm_modal(POPUP_IDS.reset, "Overwrite the spec file with the default presets?", function()
+    spec_error, spec_warn = nil, nil
+    S.specs = default_specs(); validate_selection()
+  end)
+
+  local set = cur_set()
+  local target = (S.edit_target and set.params[S.edit_target]) and S.edit_target or S.proj
+  local function proj_exists(n) return set.params[n] ~= nil end
+  name_modal(POPUP_IDS.proj_add, "New category name:", proj_exists, function(n)
+    set.params[n] = deep_copy(set.params[target] or PARAM_DEFAULTS); set.params[n].match = ""
+    table.insert(set.projections, n)
+    select_projection(n)
+  end)
+  name_modal(POPUP_IDS.proj_dup, "Copy of '" .. target .. "', new name:", proj_exists, function(n)
+    set.params[n] = deep_copy(set.params[target])
+    for i, x in ipairs(set.projections) do if x == target then table.insert(set.projections, i + 1, n) break end end
+    select_projection(n)
+  end)
+  name_modal(POPUP_IDS.proj_rename, "Rename '" .. target .. "' to:", proj_exists, function(n)
+    set.params[n] = set.params[target]; set.params[target] = nil
+    for i, x in ipairs(set.projections) do if x == target then set.projections[i] = n end end
+    if S.proj == target then S.proj = n end
+  end)
+  confirm_modal(POPUP_IDS.proj_delete, "Delete category '" .. target .. "'?", function()
+    if #set.projections <= 1 then return end
+    set.params[target] = nil
+    for i, x in ipairs(set.projections) do if x == target then table.remove(set.projections, i) break end end
+    validate_selection()
+  end)
+end
+
+local function draw_projection_list(w, h)
+  if not ImGui.BeginChild(ctx, "##proj", w, h, ImGui.ChildFlags_Border) then return end
+  local list = cur_set().projections
+  local move
+  for i, pn in ipairs(list) do
+    if ImGui.Selectable(ctx, pn .. "##p" .. i, S.proj == pn) then select_projection(pn) end
+    long_tip("projections")
+    if ImGui.BeginPopupContextItem(ctx) then
+      S.edit_target = pn
+      if ImGui.MenuItem(ctx, "Add category...") then S.popup = "proj_add"; S.edit_name = "" end
+      if ImGui.MenuItem(ctx, "Duplicate...") then S.popup = "proj_dup"; S.edit_name = pn .. " copy" end
+      if ImGui.MenuItem(ctx, "Rename...") then S.popup = "proj_rename"; S.edit_name = pn end
+      if ImGui.MenuItem(ctx, "Move up", nil, false, i > 1) then move = { i, i - 1 } end
+      if ImGui.MenuItem(ctx, "Move down", nil, false, i < #list) then move = { i, i + 1 } end
+      ImGui.Separator(ctx)
+      if ImGui.MenuItem(ctx, "Delete", nil, false, #list > 1) then S.popup = "proj_delete" end
+      ImGui.EndPopup(ctx)
+    end
+  end
+  if ImGui.BeginPopupContextWindow(ctx, "##projctx", ImGui.PopupFlags_MouseButtonRight | ImGui.PopupFlags_NoOpenOverItems) then
+    S.edit_target = S.proj
+    if ImGui.MenuItem(ctx, "Add category...") then S.popup = "proj_add"; S.edit_name = "" end
+    ImGui.EndPopup(ctx)
+  end
+  if move then
+    list[move[1]], list[move[2]] = list[move[2]], list[move[1]]
+    save_specs(S.specs)
+  end
+  ImGui.EndChild(ctx)
+end
+
+-- property grid: label on the left, control on the right
+local label_w = 150 -- set per frame from the available width
+local function grid_begin(id)
+  -- label_w in the id: ImGui only reads a fixed column width when the table is created
+  if not ImGui.BeginTable(ctx, id .. "_" .. label_w, 2, ImGui.TableFlags_SizingFixedFit | ImGui.TableFlags_NoSavedSettings) then return false end
+  ImGui.TableSetupColumn(ctx, "l", ImGui.TableColumnFlags_WidthFixed, label_w)
+  ImGui.TableSetupColumn(ctx, "v", ImGui.TableColumnFlags_WidthStretch)
+  return true
+end
+local function grid_row(lbl, tip_key)
+  ImGui.TableNextRow(ctx)
+  ImGui.TableNextColumn(ctx); label(lbl, tip_key)
+  ImGui.TableNextColumn(ctx)
+end
+local function section(title, tip_key)
+  ImGui.Spacing(ctx)
+  ImGui.SeparatorText(ctx, title)
+  if tip_key then long_tip(tip_key) end
+end
+local function half_width()
+  local spacing = ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing)
+  return (ImGui.GetContentRegionAvail(ctx) - spacing) / 2
+end
+
+-- slider (Ctrl+click to type a value, it can then go beyond the slider range)
+-- default value of a setting (right-click on a slider): the value of the built-in preset when the
+-- current preset / category is one of them, otherwise the tool default.
+-- key = the setting name (the sliders use it as their tooltip key).
+local BUILTIN = default_specs()
+local function default_for(key)
+  if BUILTIN.other[key] ~= nil then return BUILTIN.other[key] end
+  local set = BUILTIN.sets[S.set_name]
+  local p = set and set.params[S.proj]
+  if p and p[key] ~= nil then return p[key] end
+  return PARAM_DEFAULTS[key]
+end
+
+-- slider (Ctrl+click to type a value, it can then go beyond the slider range; right-click = default)
+local function slider(id, v, lo, hi, fmt, tip_key, width, is_int)
+  ImGui.SetNextItemWidth(ctx, width or -1)
+  local ch, nv
+  if is_int then
+    ch, nv = ImGui.SliderInt(ctx, id, math.floor(v + 0.5), lo, hi, fmt)
+  else
+    ch, nv = ImGui.SliderDouble(ctx, id, v, lo, hi, fmt)
+  end
+  long_tip(tip_key)
+  if ImGui.IsItemClicked(ctx, ImGui.MouseButton_Right) then
+    local d = default_for(tip_key)
+    if type(d) == "number" and d ~= v then mark_dirty(); return d end -- saved at the end of the frame
+    return v
+  end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then flush_specs() end
+  if ch then mark_dirty(); return nv end
+  return v
+end
+local function text_field(id, v, tip_key)
+  ImGui.SetNextItemWidth(ctx, -1)
+  local ch, nv = ImGui.InputText(ctx, id, v)
+  long_tip(tip_key)
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then flush_specs() end
+  if ch then mark_dirty(); return nv end
+  return v
+end
+local function check(lbl, v, tip_key)
+  local ch, nv = ImGui.Checkbox(ctx, lbl, v)
+  long_tip(tip_key)
+  if ch then mark_dirty(); flush_specs(); return nv end
+  return v
+end
+
+-- left column: what the file must measure
+local function draw_spec_sections(p)
+  local pinfo = type_info(PEAK_TYPES, p.peak_type)
+  local linfo = type_info(LOUD_TYPES, p.loud_type)
+  section("Peak", "peak")
+  if grid_begin("##g_peak") then
+    grid_row("Measurement", "peak_type"); p.peak_type = type_combo("##ptype", PEAK_TYPES, p.peak_type, "peak_type")
+    grid_row("Limit (max)", "peak");      p.peak = slider("##peak", p.peak, -24, 0, "%.1f " .. pinfo.unit, "peak")
+    ImGui.EndTable(ctx)
+  end
+
+  section("Loudness", "loud")
+  if grid_begin("##g_loud") then
+    grid_row("Measurement", "loud_type"); p.loud_type = type_combo("##ltype", LOUD_TYPES, p.loud_type, "loud_type")
+    grid_row("Target", "loud");           p.loud = slider("##loud", p.loud, -40, -6, "%.1f " .. linfo.unit, "loud")
+    grid_row("Accepted range", "lo")
+    local w = half_width()
+    p.lo = math.min(0, slider("##lo", p.lo, -10, 0, "%.1f", "lo", w))
+    ImGui.SameLine(ctx)
+    p.hi = math.max(0, slider("##hi", p.hi, 0, 10, "%+.1f", "hi"))
+    grid_row("Long files from", "long_len")
+    p.long_len = math.max(0, slider("##longlen", p.long_len, 0, 10, p.long_len > 0 and "%.1f s" or "off", "long_len"))
+    if p.long_len > 0 then
+      local lli = type_info(LOUD_TYPES, p.long_type)
+      grid_row("  Long: measurement", "long_type"); p.long_type = type_combo("##longtype", LOUD_TYPES, p.long_type, "long_type")
+      grid_row("  Long: target", "long_target");    p.long_target = slider("##longtgt", p.long_target, -40, -6, "%.1f " .. lli.unit, "long_target")
+    end
+    grid_row("Name match", "match"); p.match = text_field("##match", p.match, "match")
+    ImGui.EndTable(ctx)
+  end
+end
+
+-- right column: how the envelope is drawn
+local function draw_shape_sections(p)
+  section("Envelope", "cycles")
+  if grid_begin("##g_env") then
+    grid_row("Cycles", "cycles");   p.cycles = slider("##cyc", p.cycles, 0, 10, "%d", "cycles", nil, true)
+    grid_row("Window", "window");   p.window = clamp(slider("##win", p.window, 5, 500, "%.0f ms", "window"), 5, 2000)
+    grid_row("Tension", "tension"); p.tension = clamp(slider("##ten", p.tension, 0, 1, "%.2f", "tension"), 0, 1)
+    ImGui.EndTable(ctx)
+  end
+
+  section("Ride", "ride")
+  if grid_begin("##g_ride") then
+    grid_row("Enabled", "ride"); p.ride = check("##ride_on", p.ride, "ride")
+    if p.ride then
+      grid_row("Range", "ride_range");     p.ride_range = clamp(slider("##rrange", p.ride_range, 0, 10, "%.1f LU", "ride_range"), 0, 20)
+      grid_row("Strength", "ride_amount"); p.ride_amount = clamp(slider("##ramount", p.ride_amount, 0, 100, "%.0f %%", "ride_amount"), 0, 100)
+      grid_row("Max cut", "ride_cut");     p.ride_cut = clamp(slider("##rcut", p.ride_cut, 0, 20, "%.1f dB", "ride_cut"), 0, 30)
+      grid_row("Max boost", "ride_boost"); p.ride_boost = clamp(slider("##rboost", p.ride_boost, 0, 6, "%.1f dB", "ride_boost"), 0, 6)
+    end
+    ImGui.EndTable(ctx)
+  end
+
+  section("Peak smoothing", "smooth")
+  if grid_begin("##g_smooth") then
+    grid_row("Enabled", "smooth"); p.smooth = check("##smooth_on", p.smooth, "smooth")
+    if p.smooth then
+      grid_row("Crest threshold", "smooth_crest"); p.smooth_crest = clamp(slider("##screst", p.smooth_crest, 0, 30, "%.1f dB", "smooth_crest"), 0, 40)
+      grid_row("Strength", "smooth_amount");       p.smooth_amount = clamp(slider("##samount", p.smooth_amount, 0, 100, "%.0f %%", "smooth_amount"), 0, 100)
+      grid_row("Max reduction", "smooth_max");     p.smooth_max = clamp(slider("##smax", p.smooth_max, 0, 12, "%.1f dB", "smooth_max"), 0, 12)
+      grid_row("Ramp", "smooth_ramp");             p.smooth_ramp = clamp(slider("##sramp", p.smooth_ramp, 0.5, 20, "%.1f ms", "smooth_ramp"), 0.5, 50)
+    end
+    ImGui.EndTable(ctx)
+  end
+end
+
+local TWO_COL_MIN_W = 560 -- below this the panel falls back to one column
+
+local function draw_params_panel()
+  local p = cur_params()
+  ImGui.TextDisabled(ctx, "Sliders: Ctrl+click to type a value, right-click to reset to default.")
+  local avail = ImGui.GetContentRegionAvail(ctx)
+  if avail >= TWO_COL_MIN_W then
+    label_w = math.floor(math.min(140, avail / 2 * 0.42))
+    if ImGui.BeginTable(ctx, "##cols", 2, ImGui.TableFlags_SizingStretchSame | ImGui.TableFlags_BordersInnerV | ImGui.TableFlags_NoSavedSettings) then
+      ImGui.TableNextColumn(ctx); draw_spec_sections(p)
+      ImGui.TableNextColumn(ctx); draw_shape_sections(p)
+      ImGui.EndTable(ctx)
+    end
+  else
+    label_w = math.floor(math.min(150, avail * 0.42))
+    draw_spec_sections(p)
+    draw_shape_sections(p)
+  end
+
+  ImGui.Spacing(ctx)
+  label_w = math.floor(math.min(150, avail * 0.3))
+  if ImGui.CollapsingHeader(ctx, "Global settings (all presets)###global") then
+    local o = S.specs.other
+    if grid_begin("##g_glob") then
+      grid_row("Percentile", "percentile");   o.percentile = clamp(slider("##percentile", o.percentile, 50, 100, "%.0f", "percentile"), 1, 100)
+      grid_row("Max boost", "max_boost");     o.max_boost = clamp(slider("##max_boost", o.max_boost, 0, 36, "%.0f dB", "max_boost"), 0, 60)
+      grid_row("Gate", "gate_db");            o.gate_db = clamp(slider("##gate_db", o.gate_db, -90, -20, "%.0f dB", "gate_db"), -120, 0)
+      grid_row("Tolerance", "tolerance");     o.tolerance = clamp(slider("##tolerance", o.tolerance, 0, 3, "%.1f dB", "tolerance"), 0, 6)
+      grid_row("LUFS-I dip above", "i_dip_above"); o.i_dip_above = clamp(slider("##i_dip_above", o.i_dip_above, 0, 12, "%.1f LU", "i_dip_above"), 0, 20)
+      grid_row("Peak ceiling", "ceiling");    o.ceiling = clamp(slider("##ceiling", o.ceiling, -12, 0, "%.1f", "ceiling"), -60, 0)
+      grid_row("Ramp", "ramp_ms");            o.ramp_ms = clamp(slider("##ramp_ms", o.ramp_ms, 0, 200, "%.0f ms", "ramp_ms"), 0, 1000)
+      grid_row("Loudness keeps peak", "rms_keeps_peak"); o.rms_keeps_peak = check("##keeps", o.rms_keeps_peak, "rms_keeps_peak")
+      grid_row("Mono as dual mono", "mono_dual"); o.mono_dual = check("##dual", o.mono_dual, "mono_dual")
+      ImGui.EndTable(ctx)
+    end
+  end
+end
+
+local function draw_preset_bar()
+  label("Preset:", "preset"); ImGui.SameLine(ctx)
+  local bw, sp = 62, 4
+  local avail = ImGui.GetContentRegionAvail(ctx)
+  ImGui.SetNextItemWidth(ctx, math.max(120, avail - 4 * (bw + sp)))
+  if ImGui.BeginCombo(ctx, "##preset", S.set_name) then
+    for _, n in ipairs(S.specs.order) do
+      if ImGui.Selectable(ctx, n, S.set_name == n) then S.set_name = n; validate_selection(); save_ui_state() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  long_tip("preset")
+  ImGui.SameLine(ctx, 0, sp)
+  if ImGui.Button(ctx, "New", bw) then S.popup = "set_new"; S.edit_name = "New preset" end
+  long_tip("preset")
+  ImGui.SameLine(ctx, 0, sp)
+  if ImGui.Button(ctx, "Copy", bw) then S.popup = "set_dup"; S.edit_name = S.set_name .. " copy" end
+  long_tip("preset")
+  ImGui.SameLine(ctx, 0, sp)
+  if ImGui.Button(ctx, "Rename", bw) then S.popup = "set_rename"; S.edit_name = S.set_name end
+  long_tip("preset")
+  ImGui.SameLine(ctx, 0, sp)
+  ImGui.BeginDisabled(ctx, #S.specs.order <= 1)
+  if ImGui.Button(ctx, "Delete", bw) then S.popup = "set_delete" end
+  ImGui.EndDisabled(ctx)
+  long_tip("preset")
+  ImGui.Spacing(ctx)
+end
+
+-- horizontal bar between the top and bottom parts, drag to resize
+local function draw_splitter(h, h_min, h_max)
+  local w = ImGui.GetContentRegionAvail(ctx)
+  ImGui.InvisibleButton(ctx, "##split", math.max(1, w), 8)
+  local active, hovered = ImGui.IsItemActive(ctx), ImGui.IsItemHovered(ctx)
+  if active then
+    local _, dy = ImGui.GetMouseDelta(ctx)
+    S.top_h = clamp(h + dy, h_min, math.max(h_min, h_max))
+  end
+  if active or hovered then ImGui.SetMouseCursor(ctx, ImGui.MouseCursor_ResizeNS) end
+  if ImGui.IsItemDeactivated(ctx) then reaper.SetExtState(EXT, "top_h", tostring(math.floor(S.top_h)), true) end
+  local x1, y1 = ImGui.GetItemRectMin(ctx)
+  local x2, y2 = ImGui.GetItemRectMax(ctx)
+  local col = ImGui.GetColor(ctx, active and ImGui.Col_SeparatorActive or (hovered and ImGui.Col_SeparatorHovered or ImGui.Col_Separator))
+  local my = math.floor((y1 + y2) / 2)
+  ImGui.DrawList_AddRectFilled(ImGui.GetWindowDrawList(ctx), x1, my - 1, x2, my + 1, col)
+end
+
+-- vertical bar between the category list and the parameters, drag to resize
+local function draw_vsplitter(h, w, w_min, w_max)
+  ImGui.InvisibleButton(ctx, "##vsplit", 8, math.max(1, h))
+  local active, hovered = ImGui.IsItemActive(ctx), ImGui.IsItemHovered(ctx)
+  if active then
+    local dx = ImGui.GetMouseDelta(ctx)
+    S.left_w = clamp(w + dx, w_min, math.max(w_min, w_max))
+  end
+  if active or hovered then ImGui.SetMouseCursor(ctx, ImGui.MouseCursor_ResizeEW) end
+  if ImGui.IsItemDeactivated(ctx) then reaper.SetExtState(EXT, "left_w", tostring(math.floor(S.left_w)), true) end
+  local x1, y1 = ImGui.GetItemRectMin(ctx)
+  local x2, y2 = ImGui.GetItemRectMax(ctx)
+  local col = ImGui.GetColor(ctx, active and ImGui.Col_SeparatorActive or (hovered and ImGui.Col_SeparatorHovered or ImGui.Col_Separator))
+  local mx = math.floor((x1 + x2) / 2)
+  ImGui.DrawList_AddRectFilled(ImGui.GetWindowDrawList(ctx), mx - 1, y1, mx + 1, y2, col)
+end
+
+local function draw_top()
+  draw_preset_bar()
+  local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
+  local h_min, h_max = 120, avail_h - 250 -- keep room for the controls + a few result rows
+  local h = clamp(S.top_h, h_min, math.max(h_min, h_max))
+  local w_min, w_max = 120, avail_w - 260
+  local lw = clamp(S.left_w or math.floor(avail_w * 0.3), w_min, math.max(w_min, w_max))
+  draw_projection_list(lw, h)
+  ImGui.SameLine(ctx, 0, 0)
+  draw_vsplitter(h, lw, w_min, w_max)
+  ImGui.SameLine(ctx, 0, 0)
+  if ImGui.BeginChild(ctx, "##params", 0, h, ImGui.ChildFlags_Border) then
+    draw_params_panel()
+    ImGui.EndChild(ctx)
+  end
+  draw_splitter(h, h_min, h_max)
+end
+
+local function draw_controls()
+  ImGui.Spacing(ctx)
+  ImGui.SeparatorText(ctx, "Custom Search")
+  long_tip("search")
+  ImGui.SetNextItemWidth(ctx, -1)
+  local ch, s = ImGui.InputText(ctx, "##search", S.search)
+  long_tip("search")
+  if ch then S.search = s end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then save_ui_state() end
+
+  ImGui.Spacing(ctx)
+  local rv, v = ImGui.Checkbox(ctx, "Re-level Items", S.relevel)
+  long_tip("relevel")
+  if rv then S.relevel = v; save_ui_state() end
+
+  local avail_w = ImGui.GetContentRegionAvail(ctx)
+  local col_w = (avail_w - 8) / 2
+
+  label("Mode:", "mode"); ImGui.SameLine(ctx)
+  ImGui.SetNextItemWidth(ctx, -1)
+  if ImGui.BeginCombo(ctx, "##mode", MODES[S.mode]) then
+    for i, m in ipairs(MODES) do
+      if ImGui.Selectable(ctx, m, S.mode == i) then S.mode = i; save_ui_state() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  long_tip("mode")
+
+  ImGui.Spacing(ctx)
+  local p = cur_params()
+  local busy = S.job ~= nil
+  local bh = 26
+  ImGui.BeginDisabled(ctx, busy)
+  if ImGui.Button(ctx, "Analyze Max", col_w, bh) then start_job("analyze", "max") end
+  long_tip("analyze_max")
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Analyze Full", col_w, bh) then start_job("analyze", "full") end
+  long_tip("analyze_full")
+  if ImGui.Button(ctx, "Filter Takes", col_w, bh) then filter_takes() end
+  long_tip("filter")
+  ImGui.EndDisabled(ctx)
+  ImGui.SameLine(ctx)
+  ImGui.BeginDisabled(ctx, not busy)
+  if ImGui.Button(ctx, "Cancel", col_w, bh) then finish_job(true) end
+  long_tip("cancel")
+  ImGui.EndDisabled(ctx)
+  ImGui.BeginDisabled(ctx, busy)
+  local pl = p.peak_type == "true" and "Level True Peak" or "Level Peaks"
+  if ImGui.Button(ctx, pl .. "###lvlpk", col_w, bh) then start_job("level", "peak") end
+  long_tip("level_peak")
+  ImGui.SameLine(ctx)
+  local ll = "Level " .. type_info(LOUD_TYPES, p.loud_type).short
+  if p.long_len > 0 and p.long_type ~= p.loud_type then ll = ll .. " / " .. type_info(LOUD_TYPES, p.long_type).short end
+  if S.specs.other.rms_keeps_peak then ll = ll .. " + " .. type_info(PEAK_TYPES, p.peak_type).short end
+  if ImGui.Button(ctx, ll .. "###lvlloud", col_w, bh) then start_job("level", "loud") end
+  long_tip("level_loud")
+  if ImGui.Button(ctx, "Reset Items", col_w * 2 + ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing), bh) then reset_selected_items() end
+  long_tip("reset")
+  ImGui.EndDisabled(ctx)
+end
+
+local function draw_results()
+  ImGui.Spacing(ctx)
+  if S.job then
+    local J = S.job
+    local frac = (J.i - 1) / math.max(1, #J.items)
+    ImGui.ProgressBar(ctx, frac, -1, 0, string.format("%s  %d / %d", J.kind == "level" and "Leveling" or "Analyzing", J.i - 1, #J.items))
+  elseif S.status ~= "" then
+    ImGui.TextWrapped(ctx, S.status)
+  end
+
+  local R = S.results
+  if not R or #R.rows == 0 then return end
+  local prm = R.prm
+  local pinfo = type_info(PEAK_TYPES, prm.peak_type)
+
+  if R.kind == "analyze" then
+    if ImGui.Button(ctx, "Select out-of-spec") then select_out_of_spec() end
+    ImGui.SameLine(ctx)
+  end
+  if ImGui.Button(ctx, "Clear results") then S.results = nil; return end
+  ImGui.SameLine(ctx)
+  local spec_txt = string.format("%s: %s %.1f / %s %.1f [%+.1f %+.1f]", R.proj, pinfo.short, prm.peak,
+    type_info(LOUD_TYPES, prm.loud_type).short, prm.loud, prm.lo, prm.hi)
+  if prm.long_len > 0 then
+    spec_txt = spec_txt .. string.format(" | >=%.1fs %s %.1f", prm.long_len, type_info(LOUD_TYPES, prm.long_type).short, prm.long_target)
+  end
+  ImGui.TextDisabled(ctx, spec_txt)
+
+  -- cell texts are built once per result set (also used to measure the column widths)
+  if not R.cells then
+    local ORANGE, RED, GREY = 0xFFA040FF, 0xFF6060FF, 0x999999FF
+    local punit = pinfo.short .. " (" .. pinfo.unit .. ")"
+    local function padded_tip(r)
+      local lt = type_info(LOUD_TYPES, r.ltype)
+      local win = (r.ltype == "lufs_s") and 3.0 or 0.4
+      return string.format("This item (%.2f s) is shorter than the %s measurement window (%.1f s).\n"
+        .. "The window is padded with silence, so the file reads about %.1f dB lower than it sounds "
+        .. "and the target is often out of reach.\n\n"
+        .. "For short files use LUFS-M, or the 'Long >= (s)' rule of the category (e.g. LUFS-M normally, LUFS-S from 3 s).",
+        r.len or 0, lt.short, win, 10 * log10(math.max(1e-3, (r.len or win) / win)))
+    end
+    local function clamped_tip(r)
+      local name = "Loudness"
+      for _, t in ipairs(LOUD_TYPES) do if t.id == r.mtype then name = t.short end end
+      for _, t in ipairs(PEAK_TYPES) do if t.id == r.mtype then name = t.short end end
+      local post = (R.sub == "peak") and r.postP or r.postL
+      return string.format("Target not reached: %s %.1f instead of %.1f.\n"
+        .. "Raising the gain further would push the peaks over the limit (%.1f %s), so the tool stopped there.\n\n"
+        .. "The file is too peaky for this spec with gain only. Options: Envelope/Both mode with Ride to tame the peaks, "
+        .. "a limiter in the chain, or check the measurement (see '(padded)' in the Metric column).%s",
+        name, post or -200, r.target or 0, r.limit or 0, pinfo.unit,
+        r.padded and "\n\nThis item IS padded: that's most likely the cause." or "")
+    end
+    local function metric_txt(r)
+      local t = type_info(LOUD_TYPES, r.ltype).short
+      if r.is_long then t = t .. " (long)" end
+      if r.padded then return t .. " (padded)", ORANGE, padded_tip(r) end
+      return t
+    end
+    if R.kind == "level" then
+      R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric" }
+    elseif R.sub == "full" then
+      R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "dLoud", "Status" }
+    else
+      R.cols = { "Take", pinfo.short, "Loud", "Metric", "dPeak", "dLoud", "Status" }
+    end
+    R.cells = {}
+    for _, r in ipairs(R.rows) do
+      local c = { { r.name ~= "" and r.name or "(unnamed)" } }
+      local function add(txt, col, tip) c[#c + 1] = { txt, col, tip } end
+      if R.kind == "level" then
+        if r.skip then
+          add(r.skip, GREY)
+          for _ = 3, #R.cols do add("") end
+        else
+          local ctip = r.clamped and clamped_tip(r) or nil
+          local pover = r.postP > prm.peak + 0.05
+          add(fmt_db(r.preP)); add(fmt_db(r.preL))
+          add(fmt_delta(r.gain), r.clamped and ORANGE or nil, ctip)
+          add(tostring(r.dips) .. ((r.smooth_n or 0) > 0 and string.format(" +%d pk", r.smooth_n) or ""), nil,
+            (r.smooth_n or 0) > 0 and string.format("%d level move(s) + %d peak smoothing dip(s).", r.dips, r.smooth_n) or nil)
+          add(fmt_db(r.postP), pover and ORANGE or nil,
+            pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.", prm.peak, pinfo.unit) or nil)
+          add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
+          add(metric_txt(r))
+        end
+      else
+        local st, scol = row_status(r, prm)
+        local dl = (r.loud and r.target and r.loud > -150) and (r.loud - r.target) or nil
+        local stip
+        if st == "PEAK OVER" then
+          stip = string.format("%s %.1f is over the spec %.1f %s.", pinfo.short, r.peak, prm.peak, pinfo.unit)
+        elseif st == "LOUD" or st == "QUIET" then
+          stip = string.format("Loudness %.1f is outside the accepted range %.1f to %.1f (target %.1f %+.1f / %+.1f).",
+            r.loud, r.target + prm.lo, r.target + prm.hi, r.target, prm.lo, prm.hi)
+        end
+        if r.padded then stip = (stip and stip .. "\n\n" or "") .. padded_tip(r) end
+        if R.sub == "full" then
+          local M = r.M
+          add(fmt_db(M.pk), prm.peak_type == "sample" and M.pk > prm.peak + 0.05 and RED or nil)
+          add(fmt_db(M.tp), prm.peak_type == "true" and M.tp > prm.peak + 0.05 and RED or nil)
+          add(fmt_db(M.rms)); add(fmt_db(M.lufs_m)); add(fmt_db(M.lufs_s)); add(fmt_db(M.lufs_i))
+          add(string.format("%.2fs", r.len))
+          add(fmt_delta(dl))
+          add(st .. (r.padded and " (padded)" or "") .. (r.leveled and "  *" or ""), scol, stip)
+        else
+          add(fmt_db(r.peak)); add(fmt_db(r.loud))
+          add(metric_txt(r))
+          add(fmt_delta(r.peak - prm.peak)); add(fmt_delta(dl))
+          add(st .. (r.leveled and "  *" or ""), scol, stip)
+        end
+      end
+      R.cells[#R.cells + 1] = c
+    end
+    -- minimum width of each column = its widest content
+    local padx = ImGui.GetStyleVar(ctx, ImGui.StyleVar_CellPadding)
+    R.req = {}
+    for i, name in ipairs(R.cols) do R.req[i] = ImGui.CalcTextSize(ctx, name) end
+    for _, c in ipairs(R.cells) do
+      for i = 1, #R.cols do
+        local w = c[i] and c[i][1] ~= "" and ImGui.CalcTextSize(ctx, c[i][1]) or 0
+        if w > R.req[i] then R.req[i] = w end
+      end
+    end
+    for i = 1, #R.cols do R.req[i] = math.ceil(R.req[i] + 2) end -- content width (ImGui adds the cell padding)
+  end
+
+  -- every column at least its content, the free space shared evenly; horizontal scroll if it doesn't fit
+  local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
+  local ncol = #R.cols
+  local padx, pady = ImGui.GetStyleVar(ctx, ImGui.StyleVar_CellPadding)
+  local total = 0
+  for i = 1, ncol do total = total + R.req[i] end
+  -- vertical scrollbar only takes room when the rows don't fit
+  local row_h = ImGui.GetTextLineHeight(ctx) + pady * 2
+  local vbar = ((#R.cells + 1) * row_h + 4 > avail_h) and ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize) or 0
+  -- per column: cell padding on both sides + 1 px border; +2 for the outer borders
+  local free = avail_w - vbar - ncol * (padx * 2 + 1) - 2 - total
+  local add_w = free >= 0 and math.floor(free / ncol) or 0
+
+  local flags = ImGui.TableFlags_Borders | ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY
+              | ImGui.TableFlags_SizingFixedFit | ImGui.TableFlags_NoSavedSettings
+  if free < 0 then flags = flags | ImGui.TableFlags_ScrollX end -- only when the content can't fit
+  -- the id changes with the widths so ImGui applies the new ones (it only reads them when a table is created)
+  if ImGui.BeginTable(ctx, string.format("##res%d_%d_%d", R.id or 0, add_w, free < 0 and 1 or 0), ncol, flags, 0, 0) then
+    ImGui.TableSetupScrollFreeze(ctx, 1, 1)
+    for i, c in ipairs(R.cols) do
+      ImGui.TableSetupColumn(ctx, c, ImGui.TableColumnFlags_WidthFixed, R.req[i] + add_w)
+    end
+    ImGui.TableHeadersRow(ctx)
+    for idx, c in ipairs(R.cells) do
+      ImGui.TableNextRow(ctx)
+      ImGui.TableNextColumn(ctx)
+      if ImGui.Selectable(ctx, c[1][1] .. "##r" .. idx, false, ImGui.SelectableFlags_SpanAllColumns) then
+        focus_item(R.rows[idx].item)
+      end
+      for i = 2, ncol do
+        ImGui.TableNextColumn(ctx)
+        local cell = c[i]
+        if cell and cell[1] ~= "" then
+          if cell[2] then ImGui.TextColored(ctx, cell[2], cell[1]) else ImGui.Text(ctx, cell[1]) end
+          if cell[3] and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort | ImGui.HoveredFlags_AllowWhenOverlappedByItem) then
+            if ImGui.BeginTooltip(ctx) then
+              ImGui.PushTextWrapPos(ctx, ImGui.GetFontSize(ctx) * 30)
+              ImGui.Text(ctx, cell[3])
+              ImGui.PopTextWrapPos(ctx)
+              ImGui.EndTooltip(ctx)
+            end
+          end
+        end
+      end
+    end
+    ImGui.EndTable(ctx)
+  end
+end
+
+local function loop()
+  step_job()
+
+  if S.dock_req ~= nil then
+    ImGui.SetNextWindowDockID(ctx, S.dock_req and -1 or 0)
+    S.dock_req = nil
+  end
+  ImGui.SetNextWindowSize(ctx, 600, 880, ImGui.Cond_FirstUseEver)
+  local visible, open = ImGui.Begin(ctx, SCRIPT_NAME .. " v" .. VERSION .. "###DMDL", true, ImGui.WindowFlags_MenuBar)
+  if visible then
+    draw_menu()
+    if spec_error then
+      ImGui.PushTextWrapPos(ctx, 0)
+      ImGui.TextColored(ctx, 0xFF6060FF, spec_error)
+      ImGui.PopTextWrapPos(ctx)
+    elseif spec_warn then
+      ImGui.TextColored(ctx, 0xFFA040FF, "Spec file loaded with warnings (hover for details)")
+      if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, spec_warn) end
+      ImGui.SameLine(ctx)
+      if ImGui.SmallButton(ctx, "OK##warn") then spec_warn = nil end
+    end
+    draw_top()
+    draw_controls()
+    draw_results()
+    draw_popups()
+    -- save pending changes once nothing is being edited (slider drags save on release)
+    if specs_dirty and not ImGui.IsAnyItemActive(ctx) then flush_specs() end
+    ImGui.End(ctx)
+  end
+
+  if open then
+    reaper.defer(loop)
+  else
+    if S.job then finish_job(true) end
+  end
+end
+
+reaper.atexit(function()
+  flush_specs()
+  save_ui_state()
+end)
+
+reaper.defer(loop)
