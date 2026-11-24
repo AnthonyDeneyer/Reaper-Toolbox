@@ -109,6 +109,7 @@ local TIPS = {
   rms_keeps_peak = "Ticked: Level Loudness levels loudness AND peaks in one pass. The file goes to the loudness target while staying under the category's Peak spec: passages that would go over get a dip (Envelope / Both) or the gain is limited (Item).\nUnticked: only the 'Ceiling' is respected.",
   dry_max_corr = "Maximum gain change (dB, up or down) the chain correction may apply to an item after leveling.\n\nThe correction is meant to compensate what your chain does to the level (EQ, compressor, limiter: a few dB). When the target needs more than this, the item is flagged instead of being pushed hard into the limiters (which would crush it).",
   dry_run = "Measure through the WHOLE processing chain - take FX, track FX, folders and the master - with REAPER's own dry run render, instead of the raw item.\n\n- Analyze / Auto Analyze: the values are the ones of what you hear at the master.\n- Level / Auto Level: after leveling, the items are measured through the chain and their item volume is corrected (up to 2 correction passes + a check), e.g. when a limiter or compressor changes the loudness. Each correction pass is its own undo point.\n\nEach item is rendered alone, with its own channel count (mono files as mono). Your render settings are restored after each measurement. True peak is REAPER's when available, otherwise estimated from the tool's true peak shifted by the change of the sample peak through the chain.\nSlower: about 2 s per batch of 40 items + 0.2 s per item, per pass.",
+  qc_markers = "After each Analyze / Auto Analyze, every out-of-spec item gets a project marker at its start, named with its status, e.g.\n  QC QUIET -11.0 LU | LUFS-M -23.0 (target -12, -3/+3) | Projected | vo_..._01.wav\n\nTo check afterwards or to report to the client. Colored like the status.\n- The analyzed items' old QC markers are replaced (an item back in spec loses its marker).\n- Markers of items not analyzed stay.\n- 'Clear QC markers' (results area) removes them all.\n- Only markers starting with 'QC ' are touched.",
   mono_dual = "Measures mono files as dual mono (+3 LU), like some meters do.\n\nSet it so values match the client's QC tool. Off by default (BS.1770: mono = one channel).",
   search = "Filter on take names, used by 'Filter Takes'.\n\nSpace separated terms, all required, case-insensitive.\n'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'effort hard|heavy'  /  'dialog -menu'\nFilled automatically by the category's 'Name match'.",
   relevel = "Ticked: every selected item is (re)leveled.\nUnticked: items already leveled by the tool are skipped. Handy to work in batches over thousands of files without redoing what's done.",
@@ -202,6 +203,7 @@ local function default_specs()
       mono_dual      = false,
       dry_run        = false,
       dry_max_corr   = 6,
+      qc_markers     = true,
     },
   }
 end
@@ -261,6 +263,7 @@ local OTHER_KEYS = {
   { "mono_dual",      "mono files measured as dual mono (+3 LU)" },
   { "dry_run",        "measure through the whole chain up to the master (REAPER dry run, slower)" },
   { "dry_max_corr",   "max gain change (dB) the chain correction may apply to an item" },
+  { "qc_markers",     "Analyze puts a marker with the status on every out-of-spec item" },
 }
 
 local TOML_HEADER = [==[
@@ -1906,6 +1909,71 @@ local function dry_correct_step(J)
   end
 end
 
+-- QC markers: a project marker on each out-of-spec item, named with its status
+local QC_PREFIX = "QC "
+
+local function qc_marker_list()
+  local list, i = {}, 0
+  while true do
+    local ok, isrgn, pos, _, name, idx = reaper.EnumProjectMarkers3(0, i)
+    if ok == 0 then break end
+    if not isrgn and name:sub(1, #QC_PREFIX) == QC_PREFIX then list[#list + 1] = { pos = pos, idx = idx } end
+    i = i + 1
+  end
+  return list
+end
+
+local function clear_qc_markers(ranges) -- ranges = { {s, e}, ... } or nil for all
+  local n = 0
+  for _, m in ipairs(qc_marker_list()) do
+    local hit = not ranges
+    if ranges then
+      for _, rg in ipairs(ranges) do
+        if m.pos >= rg[1] - 0.001 and m.pos <= rg[2] + 0.001 then hit = true; break end
+      end
+    end
+    if hit and reaper.DeleteProjectMarker(0, m.idx, false) then n = n + 1 end
+  end
+  return n
+end
+
+local function marker_color(rgba)
+  local r, g, b = (rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF
+  return reaper.ColorToNative(r, g, b) | 0x1000000
+end
+
+local function qc_markers(res)
+  local ranges, marks = {}, {}
+  for _, r in ipairs(res.rows) do
+    if r.item and reaper.ValidatePtr2(0, r.item, "MediaItem*") then
+      local s = reaper.GetMediaItemInfo_Value(r.item, "D_POSITION")
+      ranges[#ranges + 1] = { s, s + reaper.GetMediaItemInfo_Value(r.item, "D_LENGTH") }
+      local prm = r.prm or res.prm
+      local st, col = row_status(r, prm)
+      if st ~= "OK" and st ~= "SKIP" then
+        local li = type_info(LOUD_TYPES, r.ltype or prm.loud_type)
+        local pi = type_info(PEAK_TYPES, prm.peak_type)
+        local what
+        if st == "PEAK OVER" then
+          what = string.format("%+.1f dB | %s %.1f (spec %.1f)", r.peak - prm.peak, pi.short, r.peak, prm.peak)
+        elseif st == "SILENT" then
+          what = "no signal"
+        else
+          what = string.format("%+.1f LU | %s %.1f (target %.0f, %+.0f/%+.0f)", r.loud - r.target, li.short, r.loud, r.target, prm.lo, prm.hi)
+        end
+        local cat = r.cat or res.proj
+        marks[#marks + 1] = { pos = s, col = col,
+          name = string.format("%s%s %s | %s | %s", QC_PREFIX, st, what, cat or "", r.name or "") }
+      end
+    end
+  end
+  reaper.Undo_BeginBlock()
+  clear_qc_markers(ranges)
+  for _, m in ipairs(marks) do reaper.AddProjectMarker2(0, false, m.pos, 0, m.name, -1, marker_color(m.col)) end
+  reaper.Undo_EndBlock("DM Dialogue Leveler: QC markers", -1)
+  return #marks
+end
+
 local function finish_job(cancelled)
   local J = S.job
   S.job = nil
@@ -1960,7 +2028,10 @@ local function finish_job(cancelled)
       if not r.skip then measured = measured + 1 end
       if row_status(r, J.prm) == "OK" then ok = ok + 1 end
     end
-    S.status = string.format("Analyzed %d items in %.1f s: %d in spec, %d out of spec / silent.%s%s", measured, dt, ok, measured - ok,
+    res.dry = J.oth.dry_run and not J.dry_error
+    local nm = J.oth.qc_markers and qc_markers(res) or nil
+    S.status = string.format("Analyzed %d items in %.1f s: %d in spec, %d out of spec / silent%s.%s%s", measured, dt, ok, measured - ok,
+      nm and string.format(" (%d QC markers)", nm) or "",
       (J.unassigned or 0) > 0 and string.format(" %d without category (not checked).", J.unassigned) or "",
       (J.ties or 0) > 0 and string.format(" %d matched 2 categories equally.", J.ties) or "")
   end
@@ -2524,6 +2595,7 @@ local function draw_params_panel()
       grid_row("Ramp", "ramp_ms");            o.ramp_ms = clamp(slider("##ramp_ms", o.ramp_ms, 0, 200, "%.0f ms", "ramp_ms"), 0, 1000)
       grid_row("Loudness keeps peak", "rms_keeps_peak"); o.rms_keeps_peak = check("##keeps", o.rms_keeps_peak, "rms_keeps_peak")
       grid_row("Mono as dual mono", "mono_dual"); o.mono_dual = check("##dual", o.mono_dual, "mono_dual")
+      grid_row("QC markers", "qc_markers"); o.qc_markers = check("##qcmk", o.qc_markers, "qc_markers")
       grid_row("Measure via master", "dry_run"); o.dry_run = check("##dryrun", o.dry_run, "dry_run")
       if o.dry_run then
         grid_row("Max chain correction", "dry_max_corr"); o.dry_max_corr = clamp(slider("##drymax", o.dry_max_corr, 0, 24, "%.1f dB", "dry_max_corr"), 0, 48)
@@ -2706,6 +2778,14 @@ local function draw_results()
     if ImGui.Button(ctx, "Select out-of-spec") then select_out_of_spec() end
     ImGui.SameLine(ctx)
   end
+  if ImGui.Button(ctx, "Clear QC markers") then
+    reaper.Undo_BeginBlock()
+    local n = clear_qc_markers(nil)
+    reaper.Undo_EndBlock("DM Dialogue Leveler: clear QC markers", -1)
+    S.status = string.format("%d QC markers removed.", n)
+  end
+  long_tip("qc_markers")
+  ImGui.SameLine(ctx)
   if ImGui.Button(ctx, "Clear results") then S.results = nil; return end
   ImGui.SameLine(ctx)
   local spec_txt = string.format("%s: %s %.1f / %s %.1f [%+.1f %+.1f]", R.proj, pinfo.short, prm.peak,
