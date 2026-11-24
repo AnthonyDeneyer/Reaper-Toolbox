@@ -1155,7 +1155,7 @@ local function plan_item(A, kind, mode, prm, oth)
   local maxP = cur[ptype]
   local Mpre = cur[mtype]
 
-  -- per-hop series used to detect what's over
+  -- per-hop series used for the initial gain (the dips use a spike-free version, see the layers below)
   local sser, thr
   if kind == "peak" then
     sser, thr = pser, target
@@ -1184,18 +1184,111 @@ local function plan_item(A, kind, mode, prm, oth)
   local gap   = math.max(0, prm.cycles) * A.win
   local shape = ten > 0.001 and 5 or 0
 
-  -- Ride: relative gain per hop bringing each syllable toward the file's median level
-  local ride = prm.ride and mode ~= MODE_ITEM
-  local ride_rel
-  if ride then
-    local Ps, Pc = prefix(A, "kp")
+  -- The envelope is built like a hand leveling, in two independent layers:
+  --  1) peak layer: short dips (Ramp of the peak smoothing) only where a peak goes over the limit.
+  --     Never merged with anything: a spike gets its own narrow dip, the phrase around it is untouched.
+  --  2) level layer: loudness dips (Cycles / Window / Tension) or Ride, measured on the signal WITHOUT
+  --     the spikes (a single plosive must not pull a whole phrase down).
+  -- The two layers add up in the final envelope.
+  local stype = (ltype == "lufs_i") and "lufs_m" or ltype
+  local pramp = math.max(0.0005, prm.smooth_ramp / 1000)
+
+  local function flat(v)
+    local t = {}
+    for i = 1, A.H do t[i] = v end
+    return t
+  end
+
+  -- peak layer. base_db[i] = gain already applied at hop i (loudest over the hop)
+  local function peak_layer(base_db)
+    local regions, cur = {}, nil
+    for i = 1, A.H do
+      local need = limit - (pser[i] + base_db[i])
+      if need < 0 then
+        local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
+        if cur and s - cur.e <= 2 * pramp then
+          cur.e = e; cur.d = math.min(cur.d, need)
+        else
+          cur = { s = s, e = e, d = need }
+          regions[#regions + 1] = cur
+        end
+      end
+    end
+    if #regions == 0 then return {}, 0 end
+    local pts = {}
+    local function add(t, d)
+      t = clamp(t, 0, A.len)
+      if #pts > 0 and t <= pts[#pts].t + 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+      pts[#pts + 1] = { t = t, db = d, shape = 0, tension = 0 }
+    end
+    for _, rg in ipairs(regions) do
+      local d = math.floor(rg.d * 10) / 10 -- round down: safely under the limit
+      add(rg.s - pramp, 0); add(rg.s, d); add(rg.e, d); add(rg.e + pramp, 0)
+    end
+    return pts, #regions
+  end
+
+  -- level layer, loudness dips: regions where the (spike-free) loudness is over the threshold
+  local function dip_points(b, env_base, gpow)
+    local s = loud_series(A, stype, gpow)
+    local regions, cur = {}, nil
+    for i = 1, A.H do
+      if A.act[i] then
+        local need = thr - (s[i] + b)
+        if need < -oth.tolerance then
+          local s0, e0 = A.t[i], math.min(A.t[i] + A.hop, A.len)
+          if cur and s0 <= cur.e + 1e-9 then
+            cur.e = math.max(cur.e, e0); cur.need = math.min(cur.need, need)
+          else
+            cur = { s = s0, e = e0, need = need }
+            regions[#regions + 1] = cur
+          end
+        end
+      end
+    end
+    -- Cycles: merge dips closer than Cycles x Window. Tension: ramp length / curve.
+    local merged = {}
+    for _, r in ipairs(regions) do
+      local last = merged[#merged]
+      if last and (r.s - last.e <= gap or r.s - ramp <= last.e + ramp) then
+        last.e = math.max(last.e, r.e); last.need = math.min(last.need, r.need)
+      else
+        merged[#merged + 1] = { s = r.s, e = r.e, need = r.need }
+      end
+    end
+    regions = merged
+    local pts = {}
+    if mode == MODE_ENV or #regions > 0 then
+      local len = A.len
+      local function add(t, d, sh, tn)
+        t = clamp(t, 0, len)
+        if #pts > 0 and math.abs(pts[#pts].t - t) < 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+        pts[#pts + 1] = { t = t, db = d, shape = sh or 0, tension = tn or 0 }
+      end
+      if #regions == 0 or regions[1].s - ramp > 0.0005 then add(0, env_base) end
+      for _, r in ipairs(regions) do
+        local v = env_base + r.need
+        if r.s - ramp > 0.0005 then add(r.s - ramp, env_base, shape, ten); add(r.s, v)
+        else add(0, v) end
+        if r.e + ramp < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + ramp, env_base)
+        else add(len, v) end
+      end
+      if pts[#pts].t < len - 0.0005 then add(len, env_base) end
+    end
+    return pts, #regions
+  end
+
+  -- level layer, Ride: relative gain per hop bringing each syllable toward the file's median level
+  local function ride_points(env_base, gpow)
+    local Ps, Pc = prefix(A, "kp", gpow)
     local R = win_series(Ps, Pc, A.H, math.max(2, n_hops(A, math.max(A.win, 0.1))), -0.691)
     local act = {}
     for i = 1, A.H do if A.act[i] then act[#act + 1] = R[i] end end
     local ref = percentile(act, 50)
     local rng, amt = math.max(0, prm.ride_range), clamp(prm.ride_amount, 0, 100) / 100
     local mcut, mboost = math.abs(prm.ride_cut), math.min(math.abs(prm.ride_boost), ENV_MAX_DB)
-    ride_rel = {}
+    mboost = math.min(mboost, ENV_MAX_DB - env_base)
+    local want = {}
     for i = 1, A.H do
       local d = 0
       if A.act[i] then
@@ -1203,20 +1296,7 @@ local function plan_item(A, kind, mode, prm, oth)
         if d > rng then d = d - rng elseif d < -rng then d = d + rng else d = 0 end
         d = clamp(d * amt, -mcut, mboost)
       end
-      ride_rel[i] = d
-    end
-  end
-
-  local function build_ride(b)
-    local item_db, env_base
-    if mode == MODE_ENV then item_db, env_base = 0, b else item_db, env_base = b, 0 end
-    -- wanted relative gain per hop: ride, capped by the peak limit and the envelope range
-    local want, capv = {}, {}
-    for i = 1, A.H do
-      local c = limit - (pser[i] + b)
-      if env_base + c > ENV_MAX_DB then c = ENV_MAX_DB - env_base end
-      capv[i] = c
-      want[i] = math.min(ride_rel[i], c)
+      want[i] = d
     end
     -- segments of similar gain
     local step = math.max(0.25, oth.tolerance)
@@ -1225,13 +1305,12 @@ local function plan_item(A, kind, mode, prm, oth)
       local w = want[i]
       if cur and math.abs(w - cur.sum / cur.n) <= step then
         cur.e, cur.n, cur.sum = i, cur.n + 1, cur.sum + w
-        if capv[i] < cur.cap then cur.cap = capv[i] end
       else
-        cur = { s = i, e = i, n = 1, sum = w, cap = capv[i] }
+        cur = { s = i, e = i, n = 1, sum = w }
         segs[#segs + 1] = cur
       end
     end
-    local function val(sg) return math.min(sg.sum / sg.n, sg.cap) end
+    local function val(sg) return sg.sum / sg.n end
     -- Cycles: segments shorter than Cycles x Window are merged into their closest neighbour
     local min_hops = math.max(1, round(math.max(0, prm.cycles) * A.win / A.hop))
     while #segs > 1 do
@@ -1249,20 +1328,18 @@ local function plan_item(A, kind, mode, prm, oth)
       end
       local t = segs[into]
       t.s, t.e = math.min(t.s, best.s), math.max(t.e, best.e)
-      t.n, t.sum, t.cap = t.n + best.n, t.sum + best.sum, math.min(t.cap, best.cap)
+      t.n, t.sum = t.n + best.n, t.sum + best.sum
       table.remove(segs, bi)
     end
-    -- final values, joined when equal
     local fin = {}
     for _, sg in ipairs(segs) do
-      local v = math.floor(val(sg) * 10) / 10 -- round down: never above the peak cap
-      if math.abs(v) < oth.tolerance * 0.5 and sg.cap >= 0 then v = 0 end
+      local v = math.floor(val(sg) * 10 + 0.5) / 10
+      if math.abs(v) < oth.tolerance * 0.5 then v = 0 end
       local last = fin[#fin]
       if last and math.abs(last.v - v) < 0.05 then last.e = sg.e else fin[#fin + 1] = { s = sg.s, e = sg.e, v = v } end
     end
     local moving = 0
     for _, sg in ipairs(fin) do if sg.v ~= 0 then moving = moving + 1 end end
-
     local pts = {}
     if mode == MODE_ENV or moving > 0 then
       local len = A.len
@@ -1285,67 +1362,39 @@ local function plan_item(A, kind, mode, prm, oth)
       end
       if pts[#pts].t < len - 0.0005 then add(len, env_base + fin[#fin].v) end
     end
-    local g, gp = hop_gains(A, item_db, pts)
-    return { item_db = item_db, points = pts, dips = moving, post = measure(A, g, gp) }
+    return pts, moving
   end
 
-  local function build(b)
-    if ride then return build_ride(b) end
-    local regions = {}
-    if mode ~= MODE_ITEM then
-      local cur
-      for i = 1, A.H do
-        -- peak limit: always enforced; loudness overs: only beyond Tolerance
-        local pneed = limit - (pser[i] + b)
-        local lneed = math.huge
-        if A.act[i] or kind == "peak" then lneed = thr - (sser[i] + b) end
-        local need = math.min(pneed, lneed)
-        if pneed < 0 or lneed < -oth.tolerance then
-          local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
-          if cur and s <= cur.e + 1e-9 then
-            cur.e = math.max(cur.e, e); cur.need = math.min(cur.need, need)
-          else
-            cur = { s = s, e = e, need = need }
-            regions[#regions + 1] = cur
-          end
-        end
-      end
-      -- Cycles: merge dips closer than Cycles x Window. Tension: ramp length / curve.
-      local merged = {}
-      for _, r in ipairs(regions) do
-        local last = merged[#merged]
-        if last and (r.s - last.e <= gap or r.s - ramp <= last.e + ramp) then
-          last.e = math.max(last.e, r.e); last.need = math.min(last.need, r.need)
-        else
-          merged[#merged + 1] = { s = r.s, e = r.e, need = r.need }
-        end
-      end
-      regions = merged
-    end
+  local ride = prm.ride and mode ~= MODE_ITEM
 
+  local function build(b)
     local item_db, env_base
     if mode == MODE_ENV then item_db, env_base = 0, b else item_db, env_base = b, 0 end
-
-    local pts = {}
-    if mode == MODE_ENV or (mode == MODE_BOTH and #regions > 0) then
-      local len = A.len
-      local function add(t, d, sh, tn)
-        t = clamp(t, 0, len)
-        if #pts > 0 and math.abs(pts[#pts].t - t) < 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
-        pts[#pts + 1] = { t = t, db = d, shape = sh or 0, tension = tn or 0 }
-      end
-      if #regions == 0 or regions[1].s - ramp > 0.0005 then add(0, env_base) end
-      for _, r in ipairs(regions) do
-        local v = env_base + r.need
-        if r.s - ramp > 0.0005 then add(r.s - ramp, env_base, shape, ten); add(r.s, v)
-        else add(0, v) end
-        if r.e + ramp < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + ramp, env_base)
-        else add(len, v) end
-      end
-      if pts[#pts].t < len - 0.0005 then add(len, env_base) end
+    if mode == MODE_ITEM then
+      local g, gp = hop_gains(A, item_db, {})
+      return { item_db = item_db, points = {}, dips = 0, peak_n = 0, post = measure(A, g, gp) }
     end
+    -- 1) spikes on the flat gain, so the level layer is measured without them
+    local P0 = peak_layer(flat(b))
+    local gpow0 = hop_gains(A, 0, P0)
+    -- 2) level layer
+    local L, moving
+    if kind == "peak" then
+      L, moving = {}, 0
+    elseif ride then
+      L, moving = ride_points(env_base, gpow0)
+    else
+      L, moving = dip_points(b, env_base, gpow0)
+    end
+    if mode == MODE_ENV and #L == 0 then
+      L = { { t = 0, db = env_base, shape = 0, tension = 0 }, { t = A.len, db = env_base, shape = 0, tension = 0 } }
+    end
+    -- 3) spikes again, on top of the level layer
+    local _, gL = hop_gains(A, item_db, L)
+    local P, pn = peak_layer(gL)
+    local pts = (#P > 0) and combine_points(L, P, A.len) or L
     local g, gp = hop_gains(A, item_db, pts)
-    return { item_db = item_db, points = pts, dips = #regions, post = measure(A, g, gp) }
+    return { item_db = item_db, points = pts, dips = moving, peak_n = pn, post = measure(A, g, gp) }
   end
 
   local plan = build(base)
@@ -1365,7 +1414,7 @@ local function plan_item(A, kind, mode, prm, oth)
   end
   -- add the peak smoothing dips to the envelope
   if smooth_pts then plan.points = combine_points(plan.points, smooth_pts, A.len) end
-  plan.smooth_n = smooth_n
+  plan.smooth_n = smooth_n + (plan.peak_n or 0)
   -- Both mode: a gain the envelope applies to the whole file belongs to the item volume.
   -- Shift so the envelope's highest point is 0 dB (envelope = relative moves only), drop it if flat.
   -- Same sound, but no more "+12 dB item / -16 dB envelope".
@@ -2656,7 +2705,7 @@ local function draw_results()
           add(fmt_db(r.preP)); add(fmt_db(r.preL))
           add(fmt_delta(r.gain), r.clamped and ORANGE or nil, ctip)
           add(tostring(r.dips) .. ((r.smooth_n or 0) > 0 and string.format(" +%d pk", r.smooth_n) or ""), nil,
-            (r.smooth_n or 0) > 0 and string.format("%d level move(s) + %d peak smoothing dip(s).", r.dips, r.smooth_n) or nil)
+            (r.smooth_n or 0) > 0 and string.format("%d level move(s) + %d short peak dip(s) (peak limit and peak smoothing).", r.dips, r.smooth_n) or nil)
           add(fmt_db(r.postP), pover and ORANGE or nil,
             pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.", prm.peak, pinfo.unit) or nil)
           add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
