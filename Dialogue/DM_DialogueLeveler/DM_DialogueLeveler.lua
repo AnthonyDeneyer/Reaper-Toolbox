@@ -728,6 +728,66 @@ local TP_COEF = {
 --   into "hops" of Window/2. Per hop: sample peak, true peak, mean power, K-weighted power.
 --   Every metric (RMS, LUFS-M/S/I, peaks) is rebuilt from the hops, with or without gains.
 ---------------------------------------------------------------------------------------------------
+-- Channels the take really plays: the take channel mode (mono downmix / mono of one channel,
+-- e.g. NVK subprojects) turns a multichannel source into mono.
+-- Returns the effective channel count, the source channel count and the mono mode (nil, "mix" or a channel index).
+local function take_channels(take)
+  local src = reaper.GetMediaItemTake_Source(take)
+  local snch = clamp(reaper.GetMediaSourceNumChannels(src) or 1, 1, 64)
+  local cm = math.floor(reaper.GetMediaItemTakeInfo_Value(take, "I_CHANMODE") or 0)
+  if snch > 1 and cm >= 2 and cm <= 66 then
+    if cm == 2 then return 1, snch, "mix" end
+    local ch = cm - 2 -- 3 = left, 4 = right, 5+ = channel 3+
+    if ch <= snch then return 1, snch, ch end
+  end
+  return snch, snch, nil
+end
+
+local function rpp_in_chain(src)
+  while src do
+    if reaper.GetMediaSourceType(src, "") == "RPP_PROJECT" then return true end
+    src = reaper.GetMediaSourceParent(src)
+  end
+  return false
+end
+
+-- REAPER's take audio accessor returns silence for subproject (.rpp) sources. Their rendered proxy
+-- (<file>.rpp-PROX, a plain WAVE file) is read instead, through a temporary copy of the item whose
+-- subproject source(s) point to the proxy. Returns the temporary item (to delete) or nil.
+local function proxy_item(item)
+  local _, ck = reaper.GetItemStateChunk(item, "", false)
+  local _, proj_fn = reaper.EnumProjects(-1)
+  local proj_dir = (proj_fn or ""):gsub("[/\\][^/\\]*$", "") -- for a relative FILE path
+  local out, depth_skip, file, ok = {}, 0, nil, false
+  local env_skip = 0
+  for line in ck:gmatch("[^\n]+") do
+    local l = line:match("^%s*(.-)%s*$")
+    if depth_skip > 0 then
+      if l:sub(1, 1) == "<" then depth_skip = depth_skip + 1
+      elseif l == ">" then depth_skip = depth_skip - 1
+      elseif depth_skip == 1 and not file then file = l:match('^FILE%s+"(.-)"') or l:match("^FILE%s+(%S+)") end
+      if depth_skip == 0 then
+        local p = (file or "") .. "-PROX"
+        if not reaper.file_exists(p) then p = proj_dir .. "/" .. p end
+        if reaper.file_exists(p) then ok = true end
+        out[#out + 1] = "<SOURCE WAVE"; out[#out + 1] = 'FILE "' .. p .. '"'; out[#out + 1] = ">"
+      end
+    elseif env_skip > 0 then
+      if l:sub(1, 1) == "<" then env_skip = env_skip + 1 elseif l == ">" then env_skip = env_skip - 1 end
+    elseif l:match("^<SOURCE%s+RPP_PROJECT") then
+      depth_skip, file = 1, nil
+    elseif l:match("^<VOLENV") then
+      env_skip = 1
+    elseif not (l:match("^I?GUID ") or l:match("^SEL ")) then
+      out[#out + 1] = line
+    end
+  end
+  if not ok then return nil end
+  local tmp = reaper.AddMediaItemToTrack(reaper.GetMediaItem_Track(item))
+  reaper.SetItemStateChunk(tmp, table.concat(out, "\n") .. "\n", false)
+  return tmp
+end
+
 local function analyze_item(item, window_ms, want_tp, mono_dual)
   local take = reaper.GetActiveTake(item)
   if not take or reaper.TakeIsMIDI(take) then return nil end
@@ -737,7 +797,8 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
   local src   = reaper.GetMediaItemTake_Source(take)
   local sr    = reaper.GetMediaSourceSampleRate(src)
   if not sr or sr <= 0 then sr = 48000 end
-  local nch   = clamp(reaper.GetMediaSourceNumChannels(src) or 1, 1, 16)
+  local nch, rnch, mono = take_channels(take)
+  nch, rnch = clamp(nch, 1, 16), clamp(rnch, 1, 64)
 
   local env = reaper.GetTakeEnvelopeByName(take, "Volume")
   local env_chunk, env_active = nil, false
@@ -753,7 +814,8 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
     reaper.SetEnvelopeStateChunk(env, (env_chunk:gsub("\nACT 1", "\nACT 0", 1)), false)
   end
 
-  local acc   = reaper.CreateTakeAudioAccessor(take)
+  local tmp_item = rpp_in_chain(src) and proxy_item(item) or nil
+  local acc   = reaper.CreateTakeAudioAccessor(tmp_item and reaper.GetActiveTake(tmp_item) or take)
   local t0    = reaper.GetAudioAccessorStartTime(acc)
   local t1    = reaper.GetAudioAccessorEndTime(acc)
   local win   = math.max(5, window_ms) / 1000
@@ -761,7 +823,7 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
   local hop   = hopN / sr
   local total = math.max(0, math.floor((t1 - t0) * sr))
   local CH    = 16384
-  local buf   = reaper.new_array(CH * nch)
+  local buf   = reaper.new_array(CH * rnch)
 
   local ks, kh = k_coefs(sr)
   local sb0, sb1, sb2, sa1, sa2 = ks.b0, ks.b1, ks.b2, ks.a1, ks.a2
@@ -785,8 +847,22 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
   while pos < total do
     local n = math.min(CH, total - pos)
     buf.clear()
-    reaper.GetAudioAccessorSamples(acc, sr, nch, t0 + pos / sr, n, buf)
-    local b = buf.table(1, n * nch)
+    reaper.GetAudioAccessorSamples(acc, sr, rnch, t0 + pos / sr, n, buf)
+    local b = buf.table(1, n * rnch)
+    if mono then -- take channel mode: mono downmix or one channel of a multichannel source
+      local m, j = {}, 0
+      if mono == "mix" then
+        local inv = 1 / rnch
+        for f = 1, n do
+          local v = 0
+          for c = 1, rnch do v = v + b[j + c] end
+          m[f] = v * inv; j = j + rnch
+        end
+      else
+        for f = 1, n do m[f] = b[j + mono]; j = j + rnch end
+      end
+      b = m
+    end
     local idx = 1
     for _ = 1, n do
       local fpk, fpow, fk = 0, 0, 0
@@ -838,6 +914,7 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
     h = h - 1
   end
   reaper.DestroyAudioAccessor(acc)
+  if tmp_item then reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(tmp_item), tmp_item) end
 
   if tvol ~= 1 then reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", tvol) end
   if env_chunk and env_active then reaper.SetEnvelopeStateChunk(env, env_chunk, false) end
@@ -1682,7 +1759,7 @@ local function dry_run_stats(items)
   for _, it in ipairs(items) do
     if index[it] then
       local take = reaper.GetActiveTake(it)
-      local nch = take and reaper.GetMediaSourceNumChannels(reaper.GetMediaItemTake_Source(take)) or 2
+      local nch = take and take_channels(take) or 2
       nch = clamp(nch or 2, 1, 64)
       if not groups[nch] then groups[nch] = {}; order[#order + 1] = nch end
       groups[nch][#groups[nch] + 1] = it
