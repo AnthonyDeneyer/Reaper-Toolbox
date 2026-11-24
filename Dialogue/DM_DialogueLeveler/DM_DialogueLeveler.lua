@@ -118,6 +118,7 @@ local TIPS = {
   level_peak = "Levels the selected items so their peak (Sample or True Peak, per category) sits at the 'Peak' value. Loudness is not targeted.",
   level_loud = "Levels the selected items to the category's loudness target (and the 'Long' target for long files), with the chosen Mode. One undo point for the whole batch.\n\nWith 'Loudness keeps Peak spec' ticked (Global settings, default) the Peak spec is respected at the same time: '+ TP' / '+ Peak' in the button name.",
   auto = "Levels every item with the category that matches its file name (Name match terms of the current preset), in one pass and one undo point.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- A name matching several categories uses the most specific one (most terms); equal ties are shown in orange.\n- Items matching no category are not touched and listed in the results.\n- Uses the current Mode, each category's own loudness / peak / envelope / ride / smoothing settings, and 'Re-level Items'.",
+  auto_analyze = "QC of every item against the category that matches its file name (same rules as Auto Level): peak, loudness (each category's own measurement), distance to target and status OK / LOUD / QUIET / PEAK OVER.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- Items matching no category are listed, not checked.\n- 'Select out-of-spec' then grabs everything to fix.",
   reset = "Puts the selected items back to their original state: item volume 0 dB and take volume envelope removed (not just emptied). The take volume, take FX and fades are not touched.\n\nOne undo point (Ctrl+Z to get the leveling back).",
 }
 
@@ -1495,6 +1496,7 @@ end
 -- QC status
 ---------------------------------------------------------------------------------------------------
 local function row_status(r, prm)
+  prm = r.prm or prm -- Auto Analyze: each row has its own category settings
   if r.skip then return "SKIP", 0x999999FF end
   if r.loud == nil or r.loud <= -150 then return "SILENT", 0x999999FF end
   local _, target = effective_loud(prm, r.len or 0)
@@ -1543,13 +1545,15 @@ local function all_audio_items()
   return list
 end
 
--- kind: "level" (sub = "peak" | "loud"), "analyze" (sub = "max" | "full"), "auto" (level loudness, category per item)
+-- kind: "level" (sub = "peak" | "loud"), "analyze" (sub = "max" | "full" | "auto"),
+--       "auto" (level loudness, category per item). Auto modes take the category of each item from its name.
 local function start_job(kind, sub)
   if S.job then return end
+  local auto = kind == "auto" or (kind == "analyze" and sub == "auto")
   local items = get_selected_audio_items()
   local scope = "selected"
   if #items == 0 then
-    if kind ~= "auto" then S.status = "No audio item selected."; return end
+    if not auto then S.status = "No audio item selected."; return end
     items, scope = all_audio_items(), "project"
     if #items == 0 then S.status = "No audio item in the project."; return end
   end
@@ -1566,8 +1570,8 @@ local function start_job(kind, sub)
     set_name = S.set_name, proj = S.proj,
     rows = {}, plans = {}, skipped = skipped, silent = 0, scope = scope,
   }
-  if kind == "auto" then
-    J.sub = "loud"
+  if auto then
+    if kind == "auto" then J.sub = "loud" end
     J.cats, J.ties, J.unassigned = {}, 0, 0
     J.set = deep_copy(cur_set())
     local keep = {}
@@ -1598,7 +1602,7 @@ local function finish_job(cancelled)
   S.job = nil
   local dt = reaper.time_precise() - J.t_start
   S.results_id = S.results_id + 1
-  local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.kind == "auto", sub = J.sub, rows = J.rows,
+  local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.cats ~= nil, sub = J.sub, rows = J.rows,
                 prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id }
   if cancelled then
     S.status = string.format("Cancelled after %d / %d items. Nothing was changed.", J.i - 1, #J.items)
@@ -1624,9 +1628,14 @@ local function finish_job(cancelled)
       J.skipped > 0 and string.format(" %d already leveled (skipped).", J.skipped) or "",
       J.silent > 0 and string.format(" %d silent (skipped).", J.silent) or "")
   else
-    local ok = 0
-    for _, r in ipairs(J.rows) do if row_status(r, J.prm) == "OK" then ok = ok + 1 end end
-    S.status = string.format("Analyzed %d items in %.1f s: %d in spec, %d out of spec / silent.", #J.rows, dt, ok, #J.rows - ok)
+    local ok, measured = 0, 0
+    for _, r in ipairs(J.rows) do
+      if not r.skip then measured = measured + 1 end
+      if row_status(r, J.prm) == "OK" then ok = ok + 1 end
+    end
+    S.status = string.format("Analyzed %d items in %.1f s: %d in spec, %d out of spec / silent.%s%s", measured, dt, ok, measured - ok,
+      (J.unassigned or 0) > 0 and string.format(" %d without category (not checked).", J.unassigned) or "",
+      (J.ties or 0) > 0 and string.format(" %d matched 2 categories equally.", J.ties) or "")
   end
   S.results = res
 end
@@ -1667,11 +1676,12 @@ local function step_job()
           set_activity(A, J.oth.gate_db)
           local g = current_gains(A)
           local M = measure(A, g, g)
-          local lt = effective_loud(J.prm, A.len)
+          local lt = effective_loud(prm, A.len)
           J.rows[#J.rows + 1] = {
             item = item, name = A.name, len = A.len, M = M,
-            peak = M[J.prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
+            peak = M[prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
             leveled = is_leveled(item),
+            cat = cat and cat.name, tie = cat and cat.tie, prm = cat and prm or nil,
           }
         end
       end
@@ -1685,7 +1695,7 @@ local function select_out_of_spec()
   local list = {}
   for _, r in ipairs(S.results.rows) do
     local st = row_status(r, S.results.prm)
-    if st ~= "OK" and st ~= "SILENT" then list[#list + 1] = r.item end
+    if st ~= "OK" and st ~= "SILENT" and st ~= "SKIP" then list[#list + 1] = r.item end
   end
   select_only(list)
   S.status = string.format("%d out-of-spec items selected.", #list)
@@ -2306,7 +2316,9 @@ local function draw_controls()
   if ImGui.Button(ctx, "Auto Level (category from name)", col_w, bh) then start_job("auto") end
   long_tip("auto")
   ImGui.SameLine(ctx)
-  if ImGui.Button(ctx, "Reset Items", col_w, bh) then reset_selected_items() end
+  if ImGui.Button(ctx, "Auto Analyze (category from name)", col_w, bh) then start_job("analyze", "auto") end
+  long_tip("auto_analyze")
+  if ImGui.Button(ctx, "Reset Items", col_w * 2 + ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing), bh) then reset_selected_items() end
   long_tip("reset")
   ImGui.EndDisabled(ctx)
 end
@@ -2379,6 +2391,8 @@ local function draw_results()
       end
     elseif R.sub == "full" then
       R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "dLoud", "Status" }
+    elseif R.auto then
+      R.cols = { "Take", "Category", "Peak", "Loud", "Metric", "dPeak", "dLoud", "Status" }
     else
       R.cols = { "Take", pinfo.short, "Loud", "Metric", "dPeak", "dLoud", "Status" }
     end
@@ -2409,7 +2423,12 @@ local function draw_results()
           add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
           add(metric_txt(r))
         end
+      elseif r.skip then
+        add(r.skip, GREY)
+        for _ = #c + 1, #R.cols do add("") end
       else
+        local prm = r.prm or prm -- Auto Analyze: the row's own category
+        local pinfo = type_info(PEAK_TYPES, prm.peak_type)
         local st, scol = row_status(r, prm)
         local dl = (r.loud and r.target and r.loud > -150) and (r.loud - r.target) or nil
         local stip
