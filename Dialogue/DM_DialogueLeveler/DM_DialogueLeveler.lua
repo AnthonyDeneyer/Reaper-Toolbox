@@ -74,6 +74,7 @@ end
 ---------------------------------------------------------------------------------------------------
 local TIPS = {
   projections = "Categories (projections) of the current preset.\n\nClick = load its values in the panel on the right (and fill Custom Search if the category has 'Name match' terms).\nDouble-click = also select every item of the project matching its 'Name match' (replaces the selection).\nRight-click = add, duplicate, rename, move or delete a category.",
+  only_session = "Show only the categories that have files in this project.\n\nThe number next to each category is how many items of the project match its 'Name match' (greyed out when 0). Categories without Name match have no count and are always shown.",
   preset = "Spec preset. Each preset has its own list of categories and values (e.g. one preset per project or per client spec).\n\nNew = empty preset, Copy = duplicate the current one, Rename, Delete.\nEverything is saved in DM_DialogueLeveler_Specs.toml next to the script (human editable).",
   peak_type = "How the peak is measured.\n\n- Sample Peak: highest sample value (dBFS).\n- True Peak: real peak between samples, 4x oversampled as per ITU-R BS.1770 (dBTP). This is what most delivery specs ask for (e.g. -6 dBTP).",
   peak = "Peak limit of the category.\n\n- Level Peaks: the file is brought to this peak value.\n- Level Loudness: used as a ceiling when 'Loudness keeps Peak spec' is ticked (Global settings). Passages going over get an envelope dip (Envelope / Both modes) or limit the gain (Item mode).\n- QC: above it = PEAK OVER.",
@@ -548,6 +549,7 @@ local S = {
   edit_name = "",
   edit_target = nil,
   top_h    = tonumber(reaper.GetExtState(EXT, "top_h")) or 400,
+  only_session = reaper.GetExtState(EXT, "only_session") == "1",
   left_w   = tonumber(reaper.GetExtState(EXT, "left_w")),
   results_id = 0,
 }
@@ -1817,12 +1819,56 @@ local function draw_popups()
   end)
 end
 
+-- number of items of the project matching each category of the current preset.
+-- Recomputed only when the project, the preset or a Name match changed (at most every 0.5 s).
+local count_cache = { key = nil, t = 0, counts = {} }
+local function category_counts()
+  local set = cur_set()
+  local parts = { reaper.GetProjectStateChangeCount(0), S.set_name }
+  for _, pn in ipairs(set.projections) do parts[#parts + 1] = set.params[pn].match end
+  local key = table.concat(parts, "\1")
+  local now = reaper.time_precise()
+  if key == count_cache.key or (count_cache.key and now - count_cache.t < 0.5) then return count_cache.counts end
+  local names = {}
+  for i = 0, reaper.CountMediaItems(0) - 1 do
+    local take = reaper.GetActiveTake(reaper.GetMediaItem(0, i))
+    if take then names[#names + 1] = take_name(take) end
+  end
+  local counts = {}
+  for _, pn in ipairs(set.projections) do
+    local q = set.params[pn].match
+    if q:match("%S") then
+      local n = 0
+      for _, nm in ipairs(names) do if name_matches(nm, q) then n = n + 1 end end
+      counts[pn] = n
+    end -- no Name match: unknown (nil)
+  end
+  count_cache.key, count_cache.t, count_cache.counts = key, now, counts
+  return counts
+end
+
 local function draw_projection_list(w, h)
   if not ImGui.BeginChild(ctx, "##proj", w, h, ImGui.ChildFlags_Border) then return end
   local list = cur_set().projections
+  local counts = category_counts()
+  local shown = 0
+  for _, pn in ipairs(list) do if not S.only_session or counts[pn] ~= 0 then shown = shown + 1 end end
+  local oc, ov = ImGui.Checkbox(ctx, "In session only", S.only_session)
+  long_tip("only_session")
+  if oc then S.only_session = ov; reaper.SetExtState(EXT, "only_session", ov and "1" or "0", true) end
+  ImGui.SameLine(ctx)
+  ImGui.TextDisabled(ctx, string.format("%d / %d", shown, #list))
+  ImGui.Separator(ctx)
+  local grey = ImGui.GetColor(ctx, ImGui.Col_TextDisabled)
   local move
   for i, pn in ipairs(list) do
-    if ImGui.Selectable(ctx, pn .. "##p" .. i, S.proj == pn, ImGui.SelectableFlags_AllowDoubleClick) then
+    local n = counts[pn]
+    if not (S.only_session and n == 0) then
+    if n == 0 then ImGui.PushStyleColor(ctx, ImGui.Col_Text, grey) end
+    local lbl = n and string.format("%s  (%d)##p%d", pn, n, i) or (pn .. "##p" .. i)
+    local clicked = ImGui.Selectable(ctx, lbl, S.proj == pn, ImGui.SelectableFlags_AllowDoubleClick)
+    if n == 0 then ImGui.PopStyleColor(ctx) end
+    if clicked then
       select_projection(pn)
       -- double-click: select every item of the project that matches the category
       if ImGui.IsMouseDoubleClicked(ctx, ImGui.MouseButton_Left) then
@@ -1845,6 +1891,7 @@ local function draw_projection_list(w, h)
       if ImGui.MenuItem(ctx, "Delete", nil, false, #list > 1) then S.popup = "proj_delete" end
       ImGui.EndPopup(ctx)
     end
+    end -- shown
   end
   if ImGui.BeginPopupContextWindow(ctx, "##projctx", ImGui.PopupFlags_MouseButtonRight | ImGui.PopupFlags_NoOpenOverItems) then
     S.edit_target = S.proj
