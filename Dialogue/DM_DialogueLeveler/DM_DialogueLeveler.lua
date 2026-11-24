@@ -2035,6 +2035,18 @@ local function finish_job(cancelled)
       (J.unassigned or 0) > 0 and string.format(" %d without category (not checked).", J.unassigned) or "",
       (J.ties or 0) > 0 and string.format(" %d matched 2 categories equally.", J.ties) or "")
   end
+  -- leveling: QC markers from the final values (through the master when measured there)
+  if (J.kind == "level" or J.kind == "auto") and J.oth.qc_markers then
+    local qrows = {}
+    for _, r in ipairs(J.rows) do
+      if not r.skip and r.postL then -- items not leveled keep their markers
+        qrows[#qrows + 1] = { item = r.item, name = r.name, len = r.len, peak = r.postP, loud = r.postL, ltype = r.ltype,
+                              cat = r.cat, prm = (r.cat and J.set and J.set.params[r.cat]) or J.prm }
+      end
+    end
+    local nm = qc_markers({ rows = qrows, prm = J.prm, proj = J.proj })
+    S.status = S.status .. string.format(" %d QC markers.", nm)
+  end
   S.status = S.status .. dry_txt
   S.results = res
 end
