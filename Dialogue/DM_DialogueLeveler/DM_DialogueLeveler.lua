@@ -107,7 +107,8 @@ local TIPS = {
   smooth_ramp = "Attack / release of each peak dip (ms).\n\nShort (1-3 ms) = only the transient is touched but can click on low sounds. Longer (5-10 ms) = smoother, takes a bit of the syllable with it.",
   i_dip_above = "LUFS-I categories only (dialogue).\n\nThe overall gain brings the integrated loudness on target; words whose LUFS-M goes more than this above the target get an envelope dip.\ne.g. target -21 and 4: dips on words above -17 LUFS-M.",
   rms_keeps_peak = "Ticked: Level Loudness levels loudness AND peaks in one pass. The file goes to the loudness target while staying under the category's Peak spec: passages that would go over get a dip (Envelope / Both) or the gain is limited (Item).\nUnticked: only the 'Ceiling' is respected.",
-  dry_run = "Measure through the take FX and track FX (your processing chain) with REAPER's own dry run render, instead of the raw item.\n\n- Analyze / Auto Analyze: the values are the ones after your chain.\n- Level / Auto Level: after leveling, the items are measured through the chain and their item volume is corrected (up to 2 correction passes + a check), e.g. when a limiter or compressor changes the loudness. Each correction pass is its own undo point.\n\nNot included: the master track and its FX. True peak is REAPER's when available, otherwise estimated from the tool's true peak shifted by the change of the sample peak through the chain.\nSlower: about 65 ms per item and per pass.",
+  dry_max_corr = "Maximum gain change (dB, up or down) the chain correction may apply to an item after leveling.\n\nThe correction is meant to compensate what your chain does to the level (EQ, compressor, limiter: a few dB). When the target needs more than this, the item is flagged instead of being pushed hard into the limiters (which would crush it).",
+  dry_run = "Measure through the WHOLE processing chain - take FX, track FX, folders and the master - with REAPER's own dry run render, instead of the raw item.\n\n- Analyze / Auto Analyze: the values are the ones of what you hear at the master.\n- Level / Auto Level: after leveling, the items are measured through the chain and their item volume is corrected (up to 2 correction passes + a check), e.g. when a limiter or compressor changes the loudness. Each correction pass is its own undo point.\n\nEach item is rendered alone, with its own channel count (mono files as mono). Your render settings are restored after each measurement. True peak is REAPER's when available, otherwise estimated from the tool's true peak shifted by the change of the sample peak through the chain.\nSlower: about 2 s per batch of 40 items + 0.2 s per item, per pass.",
   mono_dual = "Measures mono files as dual mono (+3 LU), like some meters do.\n\nSet it so values match the client's QC tool. Off by default (BS.1770: mono = one channel).",
   search = "Filter on take names, used by 'Filter Takes'.\n\nSpace separated terms, all required, case-insensitive.\n'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'effort hard|heavy'  /  'dialog -menu'\nFilled automatically by the category's 'Name match'.",
   relevel = "Ticked: every selected item is (re)leveled.\nUnticked: items already leveled by the tool are skipped. Handy to work in batches over thousands of files without redoing what's done.",
@@ -200,6 +201,7 @@ local function default_specs()
       i_dip_above    = 4,
       mono_dual      = false,
       dry_run        = false,
+      dry_max_corr   = 6,
     },
   }
 end
@@ -257,7 +259,8 @@ local OTHER_KEYS = {
   { "rms_keeps_peak", "Level Loudness also keeps peaks under the Peak spec" },
   { "i_dip_above",    "LUFS-I: dips where LUFS-M goes this far above target" },
   { "mono_dual",      "mono files measured as dual mono (+3 LU)" },
-  { "dry_run",        "measure through take / track FX with REAPER's dry run render (slower)" },
+  { "dry_run",        "measure through the whole chain up to the master (REAPER dry run, slower)" },
+  { "dry_max_corr",   "max gain change (dB) the chain correction may apply to an item" },
 }
 
 local TOML_HEADER = [==[
@@ -1610,42 +1613,70 @@ local function job_apply(J)
 end
 
 ---------------------------------------------------------------------------------------------------
--- Measure through FX: REAPER's own dry run render of the items (item + take FX + track FX, not the
--- master), action 42437, read back with RENDER_STATS. Results come in project item order.
+-- Measure through the whole chain: REAPER's own dry run render (action 43349, "Dry run render project,
+-- using the most recent render settings") with the render settings temporarily set to "selected media
+-- items via master": each item is rendered alone through take FX, track FX, folders and the master.
+-- Items are rendered with their own channel count (mono files as mono, so no +3 LU of a stereo render).
+-- The user's render settings are restored right after. Results come in project item order.
 ---------------------------------------------------------------------------------------------------
-local DRY_ACTION = "42437"
-local DRY_BATCH  = 25
+local DRY_ACTION = "43349"
+local DRY_BATCH  = 40 -- ~2 s fixed cost per dry run + ~0.2 s per item: big batches
 local DRY_KEYS   = { lufs_m = "LUFSMMAX", lufs_s = "LUFSSMAX", lufs_i = "LUFSI", rms = "RMSMMAX" }
 local DRY_PASSES = 3 -- leveling: correct, correct what's still off, verify
+local RENDER_KEYS = { "RENDER_SETTINGS", "RENDER_BOUNDSFLAG", "RENDER_NORMALIZE", "RENDER_TAILFLAG", "RENDER_CHANNELS" }
 
 local function dry_run_stats(items)
   local index = {}
   for i = 0, reaper.CountMediaItems(0) - 1 do index[reaper.GetMediaItem(0, i)] = i end
-  local list = {}
-  for _, it in ipairs(items) do if index[it] then list[#list + 1] = it end end
-  if #list == 0 then return {} end
-  table.sort(list, function(a, b) return index[a] < index[b] end)
+  -- groups by channel count, each in project order
+  local groups, order = {}, {}
+  for _, it in ipairs(items) do
+    if index[it] then
+      local take = reaper.GetActiveTake(it)
+      local nch = take and reaper.GetMediaSourceNumChannels(reaper.GetMediaItemTake_Source(take)) or 2
+      nch = clamp(nch or 2, 1, 64)
+      if not groups[nch] then groups[nch] = {}; order[#order + 1] = nch end
+      groups[nch][#groups[nch] + 1] = it
+    end
+  end
+  local map = {}
+  if #order == 0 then return map end
+
+  local saved = {}
+  for _, k in ipairs(RENDER_KEYS) do saved[k] = reaper.GetSetProjectInfo(0, k, 0, false) end
   local prev = {}
   for i = 0, reaper.CountSelectedMediaItems(0) - 1 do prev[#prev + 1] = reaper.GetSelectedMediaItem(0, i) end
   reaper.PreventUIRefresh(1)
-  reaper.Main_OnCommand(40289, 0)
-  for _, it in ipairs(list) do reaper.SetMediaItemSelected(it, true) end
-  local _, stats = reaper.GetSetProjectInfo_String(0, "RENDER_STATS", DRY_ACTION, false)
+  reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 64, true)  -- selected media items via master
+  reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 4, true) -- bounds: selected media items
+  reaper.GetSetProjectInfo(0, "RENDER_NORMALIZE", 0, true)  -- no render normalization / limiting
+  reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, true)   -- no tail
+  local err
+  for _, nch in ipairs(order) do
+    local list = groups[nch]
+    table.sort(list, function(a, b) return index[a] < index[b] end)
+    reaper.GetSetProjectInfo(0, "RENDER_CHANNELS", nch, true)
+    reaper.Main_OnCommand(40289, 0)
+    for _, it in ipairs(list) do reaper.SetMediaItemSelected(it, true) end
+    local _, stats = reaper.GetSetProjectInfo_String(0, "RENDER_STATS", DRY_ACTION, false)
+    local res, cur = {}, nil
+    for k, v in (stats or ""):gmatch("(%u+):([^;]*)") do
+      if k == "FILE" then cur = { FILE = v }; res[#res + 1] = cur
+      elseif cur then cur[k] = tonumber(v) or v end
+    end
+    if #res ~= #list then
+      err = string.format("dry run returned %d results for %d items (cancelled?)", #res, #list)
+      break
+    end
+    for i, it in ipairs(list) do map[it] = res[i] end
+  end
+  for _, k in ipairs(RENDER_KEYS) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
   reaper.Main_OnCommand(40289, 0)
   for _, it in ipairs(prev) do
     if reaper.ValidatePtr2(0, it, "MediaItem*") then reaper.SetMediaItemSelected(it, true) end
   end
   reaper.PreventUIRefresh(-1)
-  local res, cur = {}, nil
-  for k, v in (stats or ""):gmatch("(%u+):([^;]*)") do
-    if k == "FILE" then cur = { FILE = v }; res[#res + 1] = cur
-    elseif cur then cur[k] = tonumber(v) or v end
-  end
-  if #res ~= #list then
-    return nil, string.format("dry run returned %d results for %d items (cancelled?)", #res, #list)
-  end
-  local map = {}
-  for i, it in ipairs(list) do map[it] = res[i] end
+  if err then return nil, err end
   return map
 end
 
@@ -1713,6 +1744,8 @@ local function dry_correct_step(J)
         local e = p.target - cur
         e = math.min(e, p.limit - peak_now)                      -- never over the peak limit
         e = math.min(e, J.oth.max_boost - (p.item_db + p.corr))  -- nor over the max boost
+        local mc = math.abs(J.oth.dry_max_corr)                   -- nor push the item into the limiters
+        e = clamp(p.corr + e, -mc, mc) - p.corr
         if math.abs(e) > 0.05 then p.err = e end
       end
       if r and cur then r.clamped = (p.target - cur) > 0.5 and p.err == 0 end
@@ -1766,11 +1799,11 @@ local function finish_job(cancelled)
     if J.dry_error then
       dry_txt = " Through-FX measurement FAILED: " .. J.dry_error .. " (values are the item's own)."
     elseif J.kind == "analyze" then
-      dry_txt = " Measured through take / track FX (dry run)."
+      dry_txt = " Measured through the whole chain up to the master (dry run)."
     elseif J.corrected then
       local n = 0
       for _ in pairs(J.corrected) do n = n + 1 end
-      dry_txt = string.format(" Through FX (dry run): %d items corrected.", n)
+      dry_txt = string.format(" Through the chain up to the master (dry run): %d items corrected.", n)
     end
   end
   res.dry = J.oth.dry_run and not J.dry_error
@@ -1867,7 +1900,7 @@ local function step_job()
   end
   if J.i > #J.items then
     if J.oth.dry_run then
-      -- second phase: measure through take / track FX with REAPER's dry run
+      -- second phase: measure through the whole chain (master included) with REAPER's dry run
       if J.kind == "analyze" then
         J.dry_list = {}
         for _, r in ipairs(J.rows) do if r.M then J.dry_list[#J.dry_list + 1] = r end end
@@ -2362,7 +2395,10 @@ local function draw_params_panel()
       grid_row("Ramp", "ramp_ms");            o.ramp_ms = clamp(slider("##ramp_ms", o.ramp_ms, 0, 200, "%.0f ms", "ramp_ms"), 0, 1000)
       grid_row("Loudness keeps peak", "rms_keeps_peak"); o.rms_keeps_peak = check("##keeps", o.rms_keeps_peak, "rms_keeps_peak")
       grid_row("Mono as dual mono", "mono_dual"); o.mono_dual = check("##dual", o.mono_dual, "mono_dual")
-      grid_row("Measure through FX", "dry_run"); o.dry_run = check("##dryrun", o.dry_run, "dry_run")
+      grid_row("Measure via master", "dry_run"); o.dry_run = check("##dryrun", o.dry_run, "dry_run")
+      if o.dry_run then
+        grid_row("Max chain correction", "dry_max_corr"); o.dry_max_corr = clamp(slider("##drymax", o.dry_max_corr, 0, 24, "%.1f dB", "dry_max_corr"), 0, 48)
+      end
       ImGui.EndTable(ctx)
     end
   end
@@ -2524,7 +2560,7 @@ local function draw_results()
     local txt = string.format("%s  %d / %d", J.kind ~= "analyze" and "Leveling" or "Analyzing", J.i - 1, #J.items)
     if J.phase then
       frac = (J.di - 1) / math.max(1, #J.dry_list)
-      txt = string.format("Measuring through FX (dry run)%s  %d / %d",
+      txt = string.format("Measuring through the chain + master (dry run)%s  %d / %d",
         J.phase == "dry_correct" and string.format(", pass %d", math.min(J.pass, DRY_PASSES)) or "", J.di - 1, #J.dry_list)
     end
     ImGui.ProgressBar(ctx, frac, -1, 0, txt)
