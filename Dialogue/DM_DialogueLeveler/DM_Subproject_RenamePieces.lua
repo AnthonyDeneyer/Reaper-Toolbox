@@ -51,10 +51,13 @@ local function from_open_tab(path)
       for k = 0, r.CountMediaItems(proj) - 1 do
         local it = r.GetMediaItem(proj, k)
         local tk = r.GetActiveTake(it)
-        local nm = tk and r.GetTakeName(tk) or ""
-        if nm == "" and tk then nm = basename(r.GetMediaSourceFileName(r.GetMediaItemTake_Source(tk), "")) end
-        local s = r.GetMediaItemInfo_Value(it, "D_POSITION")
-        res.items[#res.items + 1] = { s = s, e = s + r.GetMediaItemInfo_Value(it, "D_LENGTH"), name = nm }
+        local src = tk and r.GetMediaItemTake_Source(tk)
+        if src and r.GetMediaSourceType(src, "") ~= "EMPTY" then -- empty items (NVK's region items) are skipped
+          local nm = r.GetTakeName(tk)
+          if nm == "" then nm = basename(r.GetMediaSourceFileName(src, "")) end
+          local s = r.GetMediaItemInfo_Value(it, "D_POSITION")
+          res.items[#res.items + 1] = { s = s, e = s + r.GetMediaItemInfo_Value(it, "D_LENGTH"), name = nm }
+        end
       end
       local m = 0
       while true do
@@ -80,13 +83,17 @@ local function from_file(path)
       depth = depth + 1
       if l:match("^<ITEM") then
         item_depth = depth
-        it = { s = 0, len = 0, names = {}, ti = 1, sel = 1, src = nil }
+        it = { s = 0, len = 0, names = {}, ti = 1, sel = 1, src = nil, audio = false }
+      elseif it and l:match("^<SOURCE") and not l:match("^<SOURCE%s+EMPTY") then
+        it.audio = true
       end
     elseif l == ">" then
       if it and depth == item_depth then
-        local nm = it.names[it.sel] or ""
-        if nm == "" then nm = basename(it.src) end
-        res.items[#res.items + 1] = { s = it.s, e = it.s + it.len, name = nm }
+        if it.audio then -- empty items (NVK's region items) are skipped
+          local nm = it.names[it.sel] or ""
+          if nm == "" then nm = basename(it.src) end
+          res.items[#res.items + 1] = { s = it.s, e = it.s + it.len, name = nm }
+        end
         it, item_depth = nil, nil
       end
       depth = depth - 1
