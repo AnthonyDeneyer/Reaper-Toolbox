@@ -1742,7 +1742,10 @@ local function dry_correct_step(J)
       end
       if cur and J.pass < DRY_PASSES then
         local e = p.target - cur
-        e = math.min(e, p.limit - peak_now)                      -- never over the peak limit
+        e = math.min(e, p.limit - peak_now)                      -- never over the peak limit at the master
+        -- gain staging: never raise the item above the peak limit at its OWN output either
+        -- (the limiters of the chain must not be used to catch an item that is too hot)
+        e = math.min(e, p.limit - (p.post[p.ptype] + p.corr))
         e = math.min(e, J.oth.max_boost - (p.item_db + p.corr))  -- nor over the max boost
         local mc = math.abs(J.oth.dry_max_corr)                   -- nor push the item into the limiters
         e = clamp(p.corr + e, -mc, mc) - p.corr
@@ -2626,11 +2629,11 @@ local function draw_results()
         R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric" }
       end
     elseif R.sub == "full" then
-      R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "dLoud", "Status" }
+      R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "Loud vs target", "Status" }
     elseif R.auto then
-      R.cols = { "Take", "Category", "Peak", "Loud", "Metric", "dPeak", "dLoud", "Status" }
+      R.cols = { "Take", "Category", "Peak", "Loud", "Metric", "Peak vs limit", "Loud vs target", "Status" }
     else
-      R.cols = { "Take", pinfo.short, "Loud", "Metric", "dPeak", "dLoud", "Status" }
+      R.cols = { "Take", pinfo.short, "Loud", "Metric", "Peak vs limit", "Loud vs target", "Status" }
     end
     R.cells = {}
     for _, r in ipairs(R.rows) do
