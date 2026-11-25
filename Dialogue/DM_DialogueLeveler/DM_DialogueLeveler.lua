@@ -121,7 +121,7 @@ local TIPS = {
   level_peak = "Levels the selected items so their peak (Sample or True Peak, per category) sits at the 'Peak' value. Loudness is not targeted.",
   level_loud = "Levels the selected items to the category's loudness target (and the 'Long' target for long files), with the chosen Mode. One undo point for the whole batch.\n\nWith 'Loudness keeps Peak spec' ticked (Global settings, default) the Peak spec is respected at the same time: '+ TP' / '+ Peak' in the button name.",
   auto = "Levels every item with the category that matches its file name (Name match terms of the current preset), in one pass and one undo point.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- A name matching several categories uses the most specific one (most terms); equal ties are shown in orange.\n- Items matching no category are not touched and listed in the results.\n- Uses the current Mode, each category's own loudness / peak / envelope / ride / smoothing settings, and 'Re-level Items'.",
-  auto_analyze = "QC of every item against the category that matches its file name (same rules as Auto Level): peak, loudness (each category's own measurement), distance to target and status OK / LOUD / QUIET / PEAK OVER.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- Items matching no category are listed, not checked.\n- 'Select out-of-spec' then grabs everything to fix.",
+  auto_analyze = "QC of every item against the category that matches its file name (same rules as Auto Level): peak, loudness (each category's own measurement), distance to target and status OK / LOUD / QUIET / PEAK OVER.\n\n- Scope: the selected items, or the whole project when nothing is selected.\n- Items matching no category are listed, not checked.\n- 'Out-of-spec only' then lists everything to fix.",
   reset = "Puts the selected items back to their original state: item volume 0 dB and take volume envelope removed (not just emptied). The take volume, take FX and fades are not touched.\n\nOne undo point (Ctrl+Z to get the leveling back).",
 }
 
@@ -2133,17 +2133,6 @@ local function step_job()
   end
 end
 
-local function select_out_of_spec()
-  if not S.results or S.results.kind ~= "analyze" then return end
-  local list = {}
-  for _, r in ipairs(S.results.rows) do
-    local st = row_status(r, S.results.prm)
-    if st ~= "OK" and st ~= "SILENT" and st ~= "SKIP" then list[#list + 1] = r.item end
-  end
-  select_only(list)
-  S.status = string.format("%d out-of-spec items selected.", #list)
-end
-
 ---------------------------------------------------------------------------------------------------
 -- UI
 ---------------------------------------------------------------------------------------------------
@@ -2197,7 +2186,7 @@ WORKFLOW
  3. Press Filter Takes: every selected item whose take name doesn't match is unselected.
  4. Pick the Mode and press Level Peaks or Level Loudness. One undo point for the whole batch.
  5. Analyze Max / Analyze Full to QC the result against the category's range, click a row
-    to jump to the item, 'Select out-of-spec' to grab everything that needs a manual touch.
+    to jump to the item, tick 'Out-of-spec only' to list just what needs a manual touch.
 
 PRESETS & CATEGORIES
  More menu: new / duplicate / rename / delete preset.
@@ -2687,43 +2676,30 @@ local function draw_vsplitter(h, w, w_min, w_max)
   ImGui.DrawList_AddRectFilled(ImGui.GetWindowDrawList(ctx), mx - 1, y1, mx + 1, y2, col)
 end
 
-local function draw_top()
-  draw_preset_bar()
-  local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
-  local h_min, h_max = 120, avail_h - 250 -- keep room for the controls + a few result rows
-  local h = clamp(S.top_h, h_min, math.max(h_min, h_max))
-  local w_min, w_max = 120, avail_w - 260
-  local lw = clamp(S.left_w or math.floor(avail_w * 0.3), w_min, math.max(w_min, w_max))
-  draw_projection_list(lw, h)
-  ImGui.SameLine(ctx, 0, 0)
-  draw_vsplitter(h, lw, w_min, w_max)
-  ImGui.SameLine(ctx, 0, 0)
-  if ImGui.BeginChild(ctx, "##params", 0, h, ImGui.ChildFlags_Border) then
-    draw_params_panel()
-    ImGui.EndChild(ctx)
-  end
-  draw_splitter(h, h_min, h_max)
+-- labels of the action column (the Level loudness label depends on the preset)
+local function action_labels(p)
+  local pl = p.peak_type == "true" and "Level True Peak" or "Level Peaks"
+  local ll = "Level " .. type_info(LOUD_TYPES, p.loud_type).short
+  if p.long_len > 0 and p.long_type ~= p.loud_type then ll = ll .. " / " .. type_info(LOUD_TYPES, p.long_type).short end
+  if S.specs.other.rms_keeps_peak then ll = ll .. " + " .. type_info(PEAK_TYPES, p.peak_type).short end
+  return pl, ll
 end
 
-local function draw_controls()
-  ImGui.Spacing(ctx)
-  ImGui.SeparatorText(ctx, "Custom Search")
-  long_tip("search")
-  ImGui.SetNextItemWidth(ctx, -1)
-  local ch, s = ImGui.InputText(ctx, "##search", S.search)
-  long_tip("search")
-  if ch then S.search = s end
-  if ImGui.IsItemDeactivatedAfterEdit(ctx) then save_ui_state() end
+-- width of the action column: the widest button label (or the Mode combo) + padding
+local function actions_width()
+  local pl, ll = action_labels(cur_params())
+  local w = 0
+  for _, t in ipairs({ pl, ll, "Auto Analyze (from name)", "Auto Level (from name)", "Mode: " .. (MODES[S.mode] or "") .. "    " }) do
+    w = math.max(w, (ImGui.CalcTextSize(ctx, t)))
+  end
+  local fpx = ImGui.GetStyleVar(ctx, ImGui.StyleVar_FramePadding)
+  local wpx = ImGui.GetStyleVar(ctx, ImGui.StyleVar_WindowPadding)
+  return math.ceil(w + fpx * 2 + wpx * 2 + ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize) + 8)
+end
 
-  ImGui.Spacing(ctx)
-  local rv, v = ImGui.Checkbox(ctx, "Re-level Items", S.relevel)
-  long_tip("relevel")
-  if rv then S.relevel = v; save_ui_state() end
-
-  local avail_w = ImGui.GetContentRegionAvail(ctx)
-  local col_w = (avail_w - 8) / 2
-
-  label("Mode:", "mode"); ImGui.SameLine(ctx)
+-- the action column at the right of the settings: mode, re-level and every button, stacked
+local function draw_actions()
+  ImGui.Text(ctx, "Mode:"); long_tip("mode"); ImGui.SameLine(ctx)
   ImGui.SetNextItemWidth(ctx, -1)
   if ImGui.BeginCombo(ctx, "##mode", MODES[S.mode]) then
     for i, m in ipairs(MODES) do
@@ -2732,43 +2708,132 @@ local function draw_controls()
     ImGui.EndCombo(ctx)
   end
   long_tip("mode")
+  local rv, v = ImGui.Checkbox(ctx, "Re-level Items", S.relevel)
+  long_tip("relevel")
+  if rv then S.relevel = v; save_ui_state() end
 
-  ImGui.Spacing(ctx)
   local p = cur_params()
   local busy = S.job ~= nil
-  local bh = 26
+  local bw, bh = -1, 26
+  local pl, ll = action_labels(p)
+  ImGui.SeparatorText(ctx, "Analyze")
   ImGui.BeginDisabled(ctx, busy)
-  if ImGui.Button(ctx, "Analyze Max", col_w, bh) then start_job("analyze", "max") end
+  if ImGui.Button(ctx, "Analyze Max", bw, bh) then start_job("analyze", "max") end
   long_tip("analyze_max")
-  ImGui.SameLine(ctx)
-  if ImGui.Button(ctx, "Analyze Full", col_w, bh) then start_job("analyze", "full") end
+  if ImGui.Button(ctx, "Analyze Full", bw, bh) then start_job("analyze", "full") end
   long_tip("analyze_full")
-  if ImGui.Button(ctx, "Filter Takes", col_w, bh) then filter_takes() end
-  long_tip("filter")
-  ImGui.EndDisabled(ctx)
-  ImGui.SameLine(ctx)
-  ImGui.BeginDisabled(ctx, not busy)
-  if ImGui.Button(ctx, "Cancel", col_w, bh) then finish_job(true) end
-  long_tip("cancel")
-  ImGui.EndDisabled(ctx)
-  ImGui.BeginDisabled(ctx, busy)
-  local pl = p.peak_type == "true" and "Level True Peak" or "Level Peaks"
-  if ImGui.Button(ctx, pl .. "###lvlpk", col_w, bh) then start_job("level", "peak") end
-  long_tip("level_peak")
-  ImGui.SameLine(ctx)
-  local ll = "Level " .. type_info(LOUD_TYPES, p.loud_type).short
-  if p.long_len > 0 and p.long_type ~= p.loud_type then ll = ll .. " / " .. type_info(LOUD_TYPES, p.long_type).short end
-  if S.specs.other.rms_keeps_peak then ll = ll .. " + " .. type_info(PEAK_TYPES, p.peak_type).short end
-  if ImGui.Button(ctx, ll .. "###lvlloud", col_w, bh) then start_job("level", "loud") end
-  long_tip("level_loud")
-  if ImGui.Button(ctx, "Auto Level (category from name)", col_w, bh) then start_job("auto") end
-  long_tip("auto")
-  ImGui.SameLine(ctx)
-  if ImGui.Button(ctx, "Auto Analyze (category from name)", col_w, bh) then start_job("analyze", "auto") end
+  if ImGui.Button(ctx, "Auto Analyze (from name)", bw, bh) then start_job("analyze", "auto") end
   long_tip("auto_analyze")
-  if ImGui.Button(ctx, "Reset Items", col_w * 2 + ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing), bh) then reset_selected_items() end
+  ImGui.SeparatorText(ctx, "Level")
+  if ImGui.Button(ctx, pl .. "###lvlpk", bw, bh) then start_job("level", "peak") end
+  long_tip("level_peak")
+  if ImGui.Button(ctx, ll .. "###lvlloud", bw, bh) then start_job("level", "loud") end
+  long_tip("level_loud")
+  if ImGui.Button(ctx, "Auto Level (from name)", bw, bh) then start_job("auto") end
+  long_tip("auto")
+  ImGui.SeparatorText(ctx, "Items")
+  if ImGui.Button(ctx, "Filter Takes", bw, bh) then filter_takes() end
+  long_tip("filter")
+  if ImGui.Button(ctx, "Reset Items", bw, bh) then reset_selected_items() end
   long_tip("reset")
   ImGui.EndDisabled(ctx)
+  ImGui.Spacing(ctx)
+  ImGui.BeginDisabled(ctx, not busy)
+  if ImGui.Button(ctx, "Cancel", bw, bh) then finish_job(true) end
+  long_tip("cancel")
+  ImGui.EndDisabled(ctx)
+end
+
+local function draw_controls()
+  ImGui.SeparatorText(ctx, "Custom Search")
+  long_tip("search")
+  ImGui.SetNextItemWidth(ctx, -1)
+  local ch, s = ImGui.InputText(ctx, "##search", S.search)
+  long_tip("search")
+  if ch then S.search = s end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then save_ui_state() end
+end
+
+-- top part: category list | settings | action column
+local function draw_top()
+  draw_preset_bar()
+  local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
+  local sp = ImGui.GetStyleVar(ctx, ImGui.StyleVar_ItemSpacing)
+  local aw = actions_width()
+  local h_min, h_max = 120, avail_h - 140 -- keep room for the search field + a few result rows
+  local h = clamp(S.top_h, h_min, math.max(h_min, h_max))
+  local w_min, w_max = 120, avail_w - 260 - aw
+  local lw = clamp(S.left_w or math.floor(avail_w * 0.3), w_min, math.max(w_min, w_max))
+  draw_projection_list(lw, h)
+  ImGui.SameLine(ctx, 0, 0)
+  draw_vsplitter(h, lw, w_min, w_max)
+  ImGui.SameLine(ctx, 0, 0)
+  if ImGui.BeginChild(ctx, "##params", -(aw + sp), h, ImGui.ChildFlags_Border) then
+    draw_params_panel()
+    ImGui.EndChild(ctx)
+  end
+  ImGui.SameLine(ctx, 0, sp)
+  if ImGui.BeginChild(ctx, "##actions", 0, h, ImGui.ChildFlags_Border) then
+    draw_actions()
+    ImGui.EndChild(ctx)
+  end
+  draw_splitter(h, h_min, h_max)
+end
+
+-- writes the result table (rows currently shown) to <project folder>/<project>_<kind>_<date>_<time>.csv
+local function csv_field(s)
+  s = tostring(s or "")
+  if s:find('[,"\r\n]') then s = '"' .. s:gsub('"', '""') .. '"' end
+  return s
+end
+
+local function export_csv(R)
+  if not R or not R.cells then return end
+  local _, proj_fn = reaper.EnumProjects(-1)
+  local dir, base
+  if proj_fn and proj_fn ~= "" then
+    dir = proj_fn:match("^(.*)[\\/]") or reaper.GetProjectPath()
+    base = (proj_fn:match("([^\\/]+)$") or "project"):gsub("%.[Rr][Pp][Pp]$", "")
+  else
+    dir, base = reaper.GetProjectPath(), "unsaved"
+  end
+  local kind = (R.kind == "level") and "Level" or "Analyze"
+  if R.sub == "full" then kind = kind .. "Full" elseif R.auto then kind = "Auto" .. kind end
+  local path = string.format("%s/%s_%s_%s.csv", dir, base:gsub('[<>:"/\\|%?%*]', "_"), kind, os.date("%Y-%m-%d_%H%M%S"))
+  local f = io.open(path, "w")
+  if not f then S.status = "CSV export failed: can't write " .. path; return end
+  f:write("sep=,\n") -- tells Excel the separator whatever the system locale
+  local head = { "Track", "Position" }
+  for _, c in ipairs(R.cols) do head[#head + 1] = c end
+  local out = {}
+  for i, h in ipairs(head) do out[i] = csv_field(h) end
+  f:write(table.concat(out, ","), "\n")
+  local n = 0
+  for idx, c in ipairs(R.cells) do
+    if not (S.only_oos and not c.oos) then
+      local it = R.rows[idx].item
+      local trk, pos = "", ""
+      if it and reaper.ValidatePtr2(0, it, "MediaItem*") then
+        local tr = reaper.GetMediaItem_Track(it)
+        if tr then _, trk = reaper.GetTrackName(tr) end
+        pos = reaper.format_timestr_pos(reaper.GetMediaItemInfo_Value(it, "D_POSITION"), "", -1)
+      end
+      out = { csv_field(trk), csv_field(pos) }
+      for i = 1, #R.cols do out[#out + 1] = csv_field(c[i] and c[i][1] or "") end
+      f:write(table.concat(out, ","), "\n")
+      n = n + 1
+    end
+  end
+  f:close()
+  S.status = string.format("%d rows exported to %s", n, path)
+end
+
+-- cheap fingerprint of the project's item selection, to notice changes made in the arrange view
+local res_sel_sig
+local function sel_signature()
+  local n = reaper.CountSelectedMediaItems(0)
+  if n == 0 then return "0" end
+  return n .. ":" .. tostring(reaper.GetSelectedMediaItem(0, 0)) .. ":" .. tostring(reaper.GetSelectedMediaItem(0, n - 1))
 end
 
 local function draw_results()
@@ -2792,10 +2857,12 @@ local function draw_results()
   local prm = R.prm
   local pinfo = type_info(PEAK_TYPES, prm.peak_type)
 
-  if R.kind == "analyze" then
-    if ImGui.Button(ctx, "Select out-of-spec") then select_out_of_spec() end
-    ImGui.SameLine(ctx)
+  local rv
+  rv, S.only_oos = ImGui.Checkbox(ctx, string.format("Out-of-spec only (%d)", R.n_oos or 0), S.only_oos or false)
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, "Shows only the items out of spec (LOUD / QUIET / PEAK OVER) and the items whose name matches no category.\nClick a row to jump to its item.")
   end
+  ImGui.SameLine(ctx)
   if ImGui.Button(ctx, "Clear QC markers") then
     reaper.Undo_BeginBlock()
     local n = clear_qc_markers(nil)
@@ -2803,6 +2870,13 @@ local function draw_results()
     S.status = string.format("%d QC markers removed.", n)
   end
   long_tip("qc_markers")
+  ImGui.SameLine(ctx)
+  ImGui.BeginDisabled(ctx, R.cells == nil)
+  if ImGui.Button(ctx, "Export CSV") then export_csv(R) end
+  ImGui.EndDisabled(ctx)
+  if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then
+    ImGui.SetTooltip(ctx, "Writes the rows shown in the table to a CSV next to the project file\n(<project>_<Analyze|Level>_<date>_<time>.csv), with each item's track and position.\nWith 'Out-of-spec only' ticked, only those rows are exported.")
+  end
   ImGui.SameLine(ctx)
   if ImGui.Button(ctx, "Clear results") then S.results = nil; return end
   ImGui.SameLine(ctx)
@@ -2835,16 +2909,23 @@ local function draw_results()
       return string.format("Target not reached: %s %.1f instead of %.1f.\n"
         .. "Raising the gain further would push the peaks over the limit (%.1f %s), so the tool stopped there.\n\n"
         .. "The file is too peaky for this spec with gain only. Options: Envelope/Both mode with Ride to tame the peaks, "
-        .. "a limiter in the chain, or check the measurement (see '(padded)' in the Metric column).%s",
+        .. "a limiter in the chain, or check the measurement (see '(too short)' in the Metric column).%s",
         name, post or -200, r.target or 0, r.limit or 0, pinfo.unit,
         r.padded and "\n\nThis item IS padded: that's most likely the cause." or "")
     end
     local function metric_txt(r)
       local t = type_info(LOUD_TYPES, r.ltype).short
       if r.is_long then t = t .. " (long)" end
-      if r.dry then t = t .. " +FX" end
-      if r.padded then return t .. " (padded)", ORANGE, padded_tip(r) end
-      return t
+      local tip
+      if r.dry then
+        t = t .. " via master"
+        tip = "Measured through the master: the track FX and the master chain are included, like the exported file."
+      end
+      if r.padded then
+        t = t .. " (too short)"
+        return t, ORANGE, padded_tip(r) .. (tip and "\n\n" .. tip or "")
+      end
+      return t, nil, tip
     end
     if R.kind == "level" then
       if R.auto then
@@ -2872,6 +2953,7 @@ local function draw_results()
       end
       if R.kind == "level" then
         if r.skip then
+          c.oos = r.nocat
           add(r.skip, GREY)
           for _ = #c + 1, #R.cols do add("") end
         else
@@ -2897,15 +2979,18 @@ local function draw_results()
               r.postL, q.target + qp.lo, q.target + qp.hi, q.target, qp.lo, qp.hi)
           end
           if not r.dry then stip = (stip and stip .. "\n\n" or "") .. "Estimated by the tool (item level). Run Analyze to check." end
+          c.oos = st == "LOUD" or st == "QUIET" or st == "PEAK OVER"
           add(st, scol, stip)
         end
       elseif r.skip then
+        c.oos = r.nocat
         add(r.skip, GREY)
         for _ = #c + 1, #R.cols do add("") end
       else
         local prm = r.prm or prm -- Auto Analyze: the row's own category
         local pinfo = type_info(PEAK_TYPES, prm.peak_type)
         local st, scol = row_status(r, prm)
+        c.oos = st == "LOUD" or st == "QUIET" or st == "PEAK OVER"
         local dl = (r.loud and r.target and r.loud > -150) and (r.loud - r.target) or nil
         local stip
         if st == "PEAK OVER" then
@@ -2922,7 +3007,7 @@ local function draw_results()
           add(fmt_db(M.rms)); add(fmt_db(M.lufs_m)); add(fmt_db(M.lufs_s)); add(fmt_db(M.lufs_i))
           add(string.format("%.2fs", r.len))
           add(fmt_delta(dl))
-          add(st .. (r.padded and " (padded)" or "") .. (r.leveled and "  *" or ""), scol, stip)
+          add(st .. (r.padded and " (too short)" or "") .. (r.leveled and "  *" or ""), scol, stip)
         else
           add(fmt_db(r.peak)); add(fmt_db(r.loud))
           add(metric_txt(r))
@@ -2932,6 +3017,8 @@ local function draw_results()
       end
       R.cells[#R.cells + 1] = c
     end
+    R.n_oos = 0
+    for _, c in ipairs(R.cells) do if c.oos then R.n_oos = R.n_oos + 1 end end
     -- minimum width of each column = its widest content
     local padx = ImGui.GetStyleVar(ctx, ImGui.StyleVar_CellPadding)
     R.req = {}
@@ -2953,7 +3040,8 @@ local function draw_results()
   for i = 1, ncol do total = total + R.req[i] end
   -- vertical scrollbar only takes room when the rows don't fit
   local row_h = ImGui.GetTextLineHeight(ctx) + pady * 2
-  local vbar = ((#R.cells + 1) * row_h + 4 > avail_h) and ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize) or 0
+  local nshown = S.only_oos and (R.n_oos or 0) or #R.cells
+  local vbar = ((nshown + 1) * row_h + 4 > avail_h) and ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize) or 0
   -- per column: cell padding on both sides + 1 px border; +2 for the outer borders
   local free = avail_w - vbar - ncol * (padx * 2 + 1) - 2 - total
   local add_w = free >= 0 and math.floor(free / ncol) or 0
@@ -2968,12 +3056,30 @@ local function draw_results()
       ImGui.TableSetupColumn(ctx, c, ImGui.TableColumnFlags_WidthFixed, R.req[i] + add_w)
     end
     ImGui.TableHeadersRow(ctx)
+    -- rows follow the project's item selection: a row is highlighted while its item is selected,
+    -- and a selection made in the arrange view scrolls the table to the first selected row
+    local sig = sel_signature()
+    local scroll_pending = sig ~= res_sel_sig
+    res_sel_sig = sig
     for idx, c in ipairs(R.cells) do
+      if S.only_oos and not c.oos then goto next_row end
       ImGui.TableNextRow(ctx)
       ImGui.TableNextColumn(ctx)
-      if ImGui.Selectable(ctx, c[1][1] .. "##r" .. idx, false, ImGui.SelectableFlags_SpanAllColumns) then
-        focus_item(R.rows[idx].item)
+      local it = R.rows[idx].item
+      local sel = it ~= nil and reaper.ValidatePtr2(0, it, "MediaItem*") and reaper.IsMediaItemSelected(it)
+      if ImGui.Selectable(ctx, c[1][1] .. "##r" .. idx, sel, ImGui.SelectableFlags_SpanAllColumns) then
+        if (ImGui.GetKeyMods(ctx) & ImGui.Mod_Ctrl) ~= 0 then
+          -- Ctrl+click: add / remove this item from the selection
+          if it and reaper.ValidatePtr2(0, it, "MediaItem*") then
+            reaper.SetMediaItemSelected(it, not sel); reaper.UpdateArrange()
+          end
+        else
+          focus_item(it)
+        end
+        res_sel_sig = sel_signature() -- our own click: don't scroll
+        scroll_pending = false
       end
+      if sel and scroll_pending then ImGui.SetScrollHereY(ctx, 0.5); scroll_pending = false end
       for i = 2, ncol do
         ImGui.TableNextColumn(ctx)
         local cell = c[i]
@@ -2989,6 +3095,7 @@ local function draw_results()
           end
         end
       end
+      ::next_row::
     end
     ImGui.EndTable(ctx)
   end
