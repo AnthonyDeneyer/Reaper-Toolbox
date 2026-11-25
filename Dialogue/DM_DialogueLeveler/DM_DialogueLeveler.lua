@@ -109,7 +109,7 @@ local TIPS = {
   rms_keeps_peak = "Ticked: Level Loudness levels loudness AND peaks in one pass. The file goes to the loudness target while staying under the category's Peak spec: passages that would go over get a dip (Envelope / Both) or the gain is limited (Item).\nUnticked: only the 'Ceiling' is respected.",
   dry_max_corr = "Maximum gain change (dB, up or down) the chain correction may apply to an item after leveling.\n\nThe correction is meant to compensate what your chain does to the level (EQ, compressor, limiter: a few dB). When the target needs more than this, the item is flagged instead of being pushed hard into the limiters (which would crush it).",
   dry_run = "Measure through the WHOLE processing chain - take FX, track FX, folders and the master - with REAPER's own dry run render, instead of the raw item.\n\n- Analyze / Auto Analyze: the values are the ones of what you hear at the master.\n- Level / Auto Level: after leveling, the items are measured through the chain and their item volume is corrected (up to 2 correction passes + a check), e.g. when a limiter or compressor changes the loudness. Each correction pass is its own undo point.\n\nEach item is rendered alone, with its own channel count (mono files as mono). Your render settings are restored after each measurement. True peak is REAPER's when available, otherwise estimated from the tool's true peak shifted by the change of the sample peak through the chain.\nSlower: about 2 s per batch of 40 items + 0.2 s per item, per pass.",
-  qc_markers = "After each Analyze / Auto Analyze, every out-of-spec item gets a project marker at its start, named with its status, e.g.\n  QC QUIET -11.0 LU | LUFS-M -23.0 (target -12, -3/+3) | Projected | vo_..._01.wav\n\nTo check afterwards or to report to the client. Colored like the status.\n- The analyzed items' old QC markers are replaced (an item back in spec loses its marker).\n- Markers of items not analyzed stay.\n- 'Clear QC markers' (results area) removes them all.\n- Only markers starting with 'QC ' are touched.",
+  qc_markers = "After each Analyze / Auto Analyze, every out-of-spec item gets a project marker at its start, named with its status, e.g.\n  QC QUIET -11.0 LU | LUFS-M -23.0 (target -12, -3/+3) | Projected | vo_..._01.wav\n\nTo check afterwards or to report to the client. Colored like the status.\n- Auto modes: an item whose name matches no category gets a 'QC NO CATEGORY' marker (purple).\n- The analyzed items' old QC markers are replaced (an item back in spec loses its marker).\n- Markers of items not analyzed stay.\n- 'Clear QC markers' (results area) removes them all.\n- Only markers starting with 'QC ' are touched.",
   mono_dual = "Measures mono files as dual mono (+3 LU), like some meters do.\n\nSet it so values match the client's QC tool. Off by default (BS.1770: mono = one channel).",
   search = "Filter on take names, used by 'Filter Takes'.\n\nSpace separated terms, all required, case-insensitive.\n'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'effort hard|heavy'  /  'dialog -menu'\nFilled automatically by the category's 'Name match'.",
   relevel = "Ticked: every selected item is (re)leveled.\nUnticked: items already leveled by the tool are skipped. Handy to work in batches over thousands of files without redoing what's done.",
@@ -1719,7 +1719,7 @@ local function start_job(kind, sub)
         if tie then J.ties = J.ties + 1 end
       else
         J.unassigned = J.unassigned + 1
-        J.rows[#J.rows + 1] = { item = it, name = name, skip = "no category matches this name" }
+        J.rows[#J.rows + 1] = { item = it, name = name, skip = "no category matches this name", nocat = true }
       end
     end
     J.items = keep
@@ -1950,7 +1950,11 @@ local function qc_markers(res)
       ranges[#ranges + 1] = { s, s + reaper.GetMediaItemInfo_Value(r.item, "D_LENGTH") }
       local prm = r.prm or res.prm
       local st, col = row_status(r, prm)
-      if st ~= "OK" and st ~= "SKIP" then
+      if r.nocat then
+        -- Auto modes: the name matches no category of the set, the item was not checked / leveled
+        marks[#marks + 1] = { pos = s, col = 0xD060D0FF,
+          name = string.format("%sNO CATEGORY | no category of '%s' matches this name | %s", QC_PREFIX, res.set_name or "", r.name or "") }
+      elseif st ~= "OK" and st ~= "SKIP" then
         local li = type_info(LOUD_TYPES, r.ltype or prm.loud_type)
         local pi = type_info(PEAK_TYPES, prm.peak_type)
         local what
@@ -2039,12 +2043,14 @@ local function finish_job(cancelled)
   if (J.kind == "level" or J.kind == "auto") and J.oth.qc_markers then
     local qrows = {}
     for _, r in ipairs(J.rows) do
-      if not r.skip and r.postL then -- items not leveled keep their markers
+      if r.nocat then
+        qrows[#qrows + 1] = { item = r.item, name = r.name, skip = r.skip, nocat = true }
+      elseif not r.skip and r.postL then -- items not leveled keep their markers
         qrows[#qrows + 1] = { item = r.item, name = r.name, len = r.len, peak = r.postP, loud = r.postL, ltype = r.ltype,
                               cat = r.cat, prm = (r.cat and J.set and J.set.params[r.cat]) or J.prm }
       end
     end
-    local nm = qc_markers({ rows = qrows, prm = J.prm, proj = J.proj })
+    local nm = qc_markers({ rows = qrows, prm = J.prm, proj = J.proj, set_name = J.set_name })
     S.status = S.status .. string.format(" %d QC markers.", nm)
   end
   S.status = S.status .. dry_txt
