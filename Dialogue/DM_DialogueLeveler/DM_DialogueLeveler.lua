@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.1.0
+-- @version 1.2.0
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.1.0"
+local VERSION      = "1.2.0"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -82,14 +82,21 @@ local TIPS = {
   loud = "Loudness target of the category, in the unit of the measurement chosen above.\n\nLevel Loudness brings every file to this value. QC compares the measured value with this target + the Range.",
   lo = "Lowest accepted value below the target (negative or 0).\n\ne.g. target -21 and Range - = -3: a file at -24 is OK, at -24.5 it is QUIET.\nOnly used by QC (Analyze), not by leveling.",
   hi = "Highest accepted value above the target (positive or 0).\n\ne.g. target -21 and Range + = +3: a file at -18 is OK, at -17.5 it is LOUD.\nOnly used by QC (Analyze), not by leveling.",
-  cycles = "Controls how many envelope points are created (Envelope / Both modes).\n\nDips closer than Cycles x Window are merged into one.\n- Low: many small, granular dips (can sound like pumping).\n- High: fewer points, one dip covers a whole syllable or phrase (more natural).\nTypically 2 to 4.",
+  cycles = "Controls how many envelope points are created (Envelope / Both modes).\n\nDips closer than Cycles x Window are merged into one.\n- Low: many small, granular dips (can sound like pumping).\n- High: fewer points, one dip covers a whole syllable or phrase (more natural).\nTypically 2 to 4.\n\nCurve envelope: gaps shorter than Cycles x Window between two dips are bridged.",
   window = "Analysis resolution, in milliseconds.\n\n- Sets the time precision of the envelope dips (and the RMS window).\n- Low (20-50 ms): follows every syllable.\n- High (100+ ms): smoother, fewer points.\nDoesn't change the LUFS definitions (400 ms / 3 s stay fixed).",
-  tension = "Shape of the transitions around an envelope dip (0 to 1).\n\n- 0: long linear ramps (V shape), very smooth transitions.\n- 1: short curved ramps (square shape), the dip hugs the syllable.\nMax ramp length is set with 'Ramp ms' (Global settings).",
+  tension = "Shape of the transitions around an envelope dip (0 to 1).\n\n- 0: long linear ramps (V shape), very smooth transitions.\n- 1: short curved ramps (square shape), the dip hugs the syllable.\nBase ramp length is set with 'Ramp ms' (Global settings), deep dips get longer ramps (Max slope).\n\nCurve envelope: speed of the ramps, 0 = slow (1/4 of Max slope), 1 = Max slope.",
   long_len = "'Long files' rule (0 = off).\n\nItems at least this long (seconds) use the 'Long' measurement and target instead of the normal loudness.\ne.g. short grunts in LUFS-M, grunts longer than 3 s in LUFS-S. The Range stays the same.",
   long_type = "Loudness measurement used for long files (see 'Long >= (s)').",
   long_target = "Loudness target for long files (see 'Long >= (s)'). Range - / + also applies.",
   match = "Search terms linked to the category.\n\nWhen you click the category they're copied into Custom Search: then just press Filter Takes to keep only this category's files.\nSyntax: space separated terms (all required), 'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'dialog gameplay -shout'",
-  ramp_ms = "Max length (ms) of the ramps before / after an envelope dip.\n\nTension shortens it (tension 1 = 20% of this value). Longer = smoother transitions, but the dip bleeds onto neighbouring sounds.",
+  ramp_ms = "Base length (ms) of the ramps before / after an envelope dip (block dips and Ride).\n\nTension shortens it (tension 1 = 20% of this value), Max slope lengthens it for deep dips, and the release is 'Release' times longer. Longer = smoother transitions, but the dip bleeds onto neighbouring sounds.",
+  curve_env = "How the loudness dips are drawn (Envelope / Both modes, Ride off).\n\n- Ticked (curve): the envelope follows the level like a gentle compressor drawn as points. Each dip is only as deep as needed at each moment, goes down ahead of the syllable (attack), comes back slowly (release), then the curve is simplified to a few points.\n- Unticked (block): classic flat-bottomed dips (one depth for the whole merged region).\n\nCurve: Cycles = gaps shorter than Cycles x Window are bridged, Tension = speed of the ramps (0 slow, 1 fast).",
+  max_slope = "Fastest the envelope may move, in dB per 10 ms (all layers).\n\nA ramp is lengthened when its change would be faster than this: a deep dip gets a long ramp, a small one stays short.\n- 1: very gentle.\n- 2: hand-leveling feel (6 dB in 30 ms).\n- 5+: fast, can be heard as pumping.\nPeak dips may move 4x faster (transients).",
+  release_mult = "Release / attack ratio.\n\nThe gain comes back up this many times slower than it goes down, like a compressor's release. 1 = symmetric (old behaviour), 2-3 = natural.",
+  hysteresis = "Extra margin (dB) to leave a dip.\n\nA dip starts when the level goes over spec by more than Tolerance and only ends when it falls back under (Tolerance - Hysteresis). Avoids dips flickering on / off with the level.",
+  peak_max_db = "Maximum depth (dB) of a dip placed on a single peak going over the limit.\n\nWhat's left above is taken off the overall gain instead, so a plosive can't punch a deep hole in the envelope.",
+  simplify_db = "Removes the envelope points that aren't needed (dB, 0 = off).\n\nThe envelope is redrawn with as few points as possible while staying within this many dB of the computed one. It is only ever lowered, never raised, so peaks stay under the limit; the overall gain then puts the file back on target.\n- 0.25: close to the computed curve.\n- 0.5: good balance.\n- 1+: very few points, hand-leveling look.",
+  peak_release_ms = "Release (ms) of the dips placed on peaks (peak limit layer and Smooth peaks).\n\nThe attack stays short (Smooth ramp), the gain comes back over this time: no more '5 ms in / 5 ms out' gain clicks.",
   percentile = "Envelope / Both modes: how the overall gain is chosen.\n\nItem volume puts this percentile of the active windows on target; louder passages get dips. The gain is then refined so the measurement lands right on target.\n- 90: 'hand leveling' style (body of the file on target, peaks tamed).\n- 100: gain based on the loudest passage (almost no dips).",
   gate_db = "Silence threshold (dB RMS).\n\nQuieter windows are ignored when computing the gain and the dips (silences, room tone, reverb tails). Doesn't change LUFS-I, which has its own BS.1770 gating.",
   max_boost = "Maximum gain (dB) an item can receive.\n\nAvoids pushing up an almost empty or very quiet file (and its noise floor). If the target isn't reached because of this limit, the value is shown in orange in the results.",
@@ -198,6 +205,13 @@ local function default_specs()
       max_boost      = 24,
       ceiling        = -1,
       tolerance      = 0.5,
+      curve_env      = true,
+      max_slope      = 2.0,
+      release_mult   = 2.5,
+      hysteresis     = 1.0,
+      peak_max_db    = 6.0,
+      peak_release_ms = 30,
+      simplify_db    = 0.5,
       rms_keeps_peak = true,
       i_dip_above    = 4,
       mono_dual      = false,
@@ -252,12 +266,19 @@ local PARAM_KEYS = {
   { "smooth_ramp",   "attack / release of the peak dips (ms)" },
 }
 local OTHER_KEYS = {
-  { "ramp_ms",        "max ramp length around a dip (ms)" },
+  { "ramp_ms",        "base ramp length around a dip (ms)" },
   { "percentile",     "Both / Envelope: percentile of the loud windows put on target" },
   { "gate_db",        "windows under this RMS (dB) are ignored" },
   { "max_boost",      "max gain applied to an item (dB)" },
   { "ceiling",        "absolute peak ceiling" },
   { "tolerance",      "over spec by more than this = dip (dB)" },
+  { "curve_env",      "true = dips follow the level (curve), false = flat-bottomed block dips" },
+  { "max_slope",      "fastest envelope move (dB per 10 ms), deep dips get longer ramps" },
+  { "release_mult",   "the gain comes back this many times slower than it goes down" },
+  { "hysteresis",     "a dip ends only below (tolerance - hysteresis) (dB)" },
+  { "peak_max_db",    "max depth of a dip on one peak, the rest lowers the overall gain (dB)" },
+  { "peak_release_ms", "release of the dips placed on peaks (ms)" },
+  { "simplify_db",    "points removed while the envelope stays within this many dB (0 = off)" },
   { "rms_keeps_peak", "Level Loudness also keeps peaks under the Peak spec" },
   { "i_dip_above",    "LUFS-I: dips where LUFS-M goes this far above target" },
   { "mono_dual",      "mono files measured as dual mono (+3 LU)" },
@@ -1132,7 +1153,58 @@ end
 -- Smooth peaks: short dips on the 5 ms blocks whose peak sticks out of the local RMS (Window) by more
 -- than smooth_crest, like a fast gentle compressor. Applies the dips to A (so leveling works on the
 -- smoothed signal) and returns them as envelope points (dB, relative).
-local function smooth_peaks(A, prm)
+local PEAK_SLOPE_MULT = 4   -- dips on peaks may go down this many times faster than Max slope
+local SMOOTH_MIN_DB   = 0.5 -- peak smoothing dips shallower than this are not drawn
+local MIN_POINT_GAP   = 0.010 -- s, envelope points closer than this are merged (when simplifying)...
+local MIN_GAP_MAX_DB  = 1.0   -- ...when it costs at most this much extra reduction (dB)
+local MIN_GAP_COST    = 0.01  -- ...and extra depth x duration stays under this (dB x s: 1 dB over 10 ms)
+
+-- envelope slope limit, dB per second
+local function slope_s(oth) return math.max(0.1, oth.max_slope or 2) * 100 end
+
+-- Short dips on peaks. regions = { {s, e, d}, ... } (consecutive hops, d < 0 dB).
+-- Attack: at least att_min, never faster than PEAK_SLOPE_MULT x Max slope.
+-- Release: at least rel_min, never faster than Max slope. Dips less than one Window apart (between the end
+-- of one's release and the start of the next one's attack) are merged into one: fewer points.
+local function peak_dip_points(A, regions, att_min, rel_min, slope)
+  if #regions == 0 then return {}, 0 end
+  local function att(d) return math.max(att_min, MIN_POINT_GAP, -d / (PEAK_SLOPE_MULT * slope)) end -- >= MIN_POINT_GAP: no overlapping pair
+  local function rel(d) return math.max(rel_min, -d / slope) end
+  local m = regions
+  repeat
+    local out, changed = {}, false
+    for _, rg in ipairs(m) do
+      local last = out[#out]
+      if last and rg.s - att(rg.d) <= last.e + rel(last.d) + A.win then
+        last.e = math.max(last.e, rg.e); last.d = math.min(last.d, rg.d); changed = true
+      else
+        out[#out + 1] = { s = rg.s, e = rg.e, d = rg.d }
+      end
+    end
+    m = out
+  until not changed
+  local pts = {}
+  local function add(t, d)
+    t = clamp(t, 0, A.len)
+    if #pts > 0 and t <= pts[#pts].t + 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
+    pts[#pts + 1] = { t = t, db = d, shape = 0, tension = 0 }
+  end
+  for _, rg in ipairs(m) do
+    local r = rel(rg.d)
+    if rg.e - rg.s <= 2 * A.hop + 1e-6 then
+      -- short dip: V shape (3 points instead of a 5 ms flat bottom drawn as 2 nearly overlapping points).
+      -- The bottom is at the start of the peak, a bit deeper so the release line is still at the
+      -- needed depth at its end: same safety, one point less.
+      local D = rg.d * (rg.e - rg.s + r) / r
+      add(rg.s - att(D), 0); add(rg.s, D); add(rg.e + r, 0)
+    else
+      add(rg.s - att(rg.d), 0); add(rg.s, rg.d); add(rg.e, rg.d); add(rg.e + r, 0)
+    end
+  end
+  return pts, #m
+end
+
+local function smooth_peaks(A, prm, oth)
   local P = (prm.peak_type == "true") and A.tp or A.pk
   local Ps, Pc = prefix(A, "pw")
   local L = win_series(Ps, Pc, A.H, n_win(A), 0)
@@ -1147,24 +1219,22 @@ local function smooth_peaks(A, prm)
     end
     if r < -0.05 then
       local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
-      if cur and s - cur.e <= 2 * ramp then
+      if cur and s <= cur.e + 1e-9 then
         cur.e = e; cur.d = math.min(cur.d, r)
       else
         cur = { s = s, e = e, d = r }
         regions[#regions + 1] = cur
       end
+    else
+      cur = nil
     end
   end
+  -- dips under SMOOTH_MIN_DB aren't worth 4 points (this layer isn't a spec: dropping them is safe)
+  local kept = {}
+  for _, rg in ipairs(regions) do if rg.d <= -SMOOTH_MIN_DB then kept[#kept + 1] = rg end end
+  regions = kept
   if #regions == 0 then return nil, 0 end
-  local pts = {}
-  local function add(t, d)
-    t = clamp(t, 0, A.len)
-    if #pts > 0 and t <= pts[#pts].t + 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
-    pts[#pts + 1] = { t = t, db = d, shape = 0, tension = 0 }
-  end
-  for _, rg in ipairs(regions) do
-    add(rg.s - ramp, 0); add(rg.s, rg.d); add(rg.e, rg.d); add(rg.e + ramp, 0)
-  end
+  local pts, n = peak_dip_points(A, regions, ramp, math.max(ramp, (oth.peak_release_ms or 30) / 1000), slope_s(oth))
   -- apply to the analysis data
   local g, gp = hop_gains(A, 0, pts)
   for i = 1, A.H do
@@ -1174,7 +1244,146 @@ local function smooth_peaks(A, prm)
     A.pw[i] = A.pw[i] * m
     A.kp[i] = A.kp[i] * m
   end
-  return pts, #regions
+  return pts, n
+end
+
+-- Ramer-Douglas-Peucker (polyline within eps dB of the curve), then every kept segment that passes
+-- above the curve is lowered by its excess: never less reduction than needed (no level over spec),
+-- at most ~eps more.
+local function simplify_points(pts, eps)
+  local n = #pts
+  if n <= 2 then return pts end
+  local function line(a, b, t)
+    local pa, pb = pts[a], pts[b]
+    local dt = pb.t - pa.t
+    return (dt > 1e-12) and (pa.db + (pb.db - pa.db) * (t - pa.t) / dt) or pa.db
+  end
+  local keep = { [1] = true, [n] = true }
+  local stack = { { 1, n } }
+  while #stack > 0 do
+    local seg = table.remove(stack)
+    local a, b = seg[1], seg[2]
+    local worst, wi = eps, nil
+    for k = a + 1, b - 1 do
+      local d = math.abs(pts[k].db - line(a, b, pts[k].t))
+      if d > worst then worst, wi = d, k end
+    end
+    if wi then
+      keep[wi] = true
+      stack[#stack + 1] = { a, wi }
+      stack[#stack + 1] = { wi, b }
+    end
+  end
+  local function sorted_keep()
+    local t = {}
+    for k = 1, n do if keep[k] then t[#t + 1] = k end end
+    return t
+  end
+  -- segments more than 0.1 dB above the curve keep one more point where they are the furthest above
+  local idx = sorted_keep()
+  stack = {}
+  for j = 1, #idx - 1 do stack[#stack + 1] = { idx[j], idx[j + 1] } end
+  while #stack > 0 do
+    local seg = table.remove(stack)
+    local a, b = seg[1], seg[2]
+    local worst, wi = 0.1, nil
+    for k = a + 1, b - 1 do
+      local d = line(a, b, pts[k].t) - pts[k].db
+      if d > worst then worst, wi = d, k end
+    end
+    if wi then
+      keep[wi] = true
+      stack[#stack + 1] = { a, wi }
+      stack[#stack + 1] = { wi, b }
+    end
+  end
+  idx = sorted_keep()
+  -- what's left above (<= 0.1 dB): lower the segment's two points
+  local db = {}
+  for j, k in ipairs(idx) do db[j] = pts[k].db end
+  for j = 1, #idx - 1 do
+    local a, b = idx[j], idx[j + 1]
+    local over = 0
+    for k = a + 1, b - 1 do
+      local d = line(a, b, pts[k].t) - pts[k].db
+      if d > over then over = d end
+    end
+    if over > 1e-6 then
+      db[j] = math.min(db[j], pts[a].db - over)
+      db[j + 1] = math.min(db[j + 1], pts[b].db - over)
+    end
+  end
+  local out = {}
+  for j, k in ipairs(idx) do out[j] = { t = pts[k].t, db = db[j], shape = pts[k].shape or 0, tension = pts[k].tension or 0 } end
+
+  -- no two points closer than MIN_POINT_GAP: the shallower one of a too close pair is removed and the
+  -- remaining one lowered just enough for the line to stay at or under the original curve (max 3 dB)
+  local function poly_at(poly, t)
+    if t <= poly[1].t then return poly[1].db end
+    for q = 1, #poly - 1 do
+      local a, b = poly[q], poly[q + 1]
+      if t <= b.t then
+        local dt = b.t - a.t
+        return (dt > 1e-12) and (a.db + (b.db - a.db) * (t - a.t) / dt) or math.min(a.db, b.db)
+      end
+    end
+    return poly[#poly].db
+  end
+  local changed = true
+  while changed and #out > 2 do
+    changed = false
+    for j = 1, #out - 1 do
+      if out[j + 1].t - out[j].t < MIN_POINT_GAP then
+        -- try removing either point of the pair, keep the option that needs the least extra reduction
+        local best_trial, best_cost = nil, MIN_GAP_COST + 1e-12
+        for _, rem in ipairs({ j, j + 1 }) do
+          if rem > 1 and rem < #out then
+            local trial = {}
+            for q = 1, #out do if q ~= rem then trial[#trial + 1] = { t = out[q].t, db = out[q].db, shape = out[q].shape, tension = out[q].tension } end end
+            local kept = j -- the other point of the pair, in trial (removing rem shifts j + 1 down to j)
+            local t0, t1 = out[rem - 1].t, out[rem + 1].t
+            local delta, ok = 0, true
+            for _, p in ipairs(pts) do
+              if p.t > t0 and p.t < t1 then
+                local over = poly_at(trial, p.t) - p.db
+                if over > 1e-6 then
+                  -- weight of the kept point at p.t (linear interpolation)
+                  local kp = trial[kept]
+                  local nb = (p.t < kp.t) and trial[kept - 1] or trial[kept + 1]
+                  local w = 0
+                  if nb and math.abs(kp.t - nb.t) > 1e-12 then w = 1 - math.abs(p.t - kp.t) / math.abs(kp.t - nb.t) end
+                  if w < 0.2 then ok = false break end
+                  delta = math.max(delta, over / w)
+                end
+              end
+            end
+            if ok and delta <= MIN_GAP_MAX_DB then
+              trial[kept].db = trial[kept].db - delta
+              -- cost = extra reduction x time (area between the current and the trial envelope, dB x s):
+              -- removing a point between two dips bridges them, lowering the kept one lowers its segments
+              local ta = trial[kept - 1] and trial[kept - 1].t or trial[kept].t
+              local tb = trial[kept + 1] and trial[kept + 1].t or trial[kept].t
+              local cost, steps = 0, 64
+              local dt = (tb - ta) / steps
+              if dt > 0 then
+                for q = 0, steps - 1 do
+                  local t = ta + (q + 0.5) * dt
+                  cost = cost + math.max(0, poly_at(out, t) - poly_at(trial, t)) * dt
+                end
+              end
+              if cost < best_cost then best_trial, best_cost = trial, cost end
+            end
+          end
+        end
+        if best_trial then
+          out = best_trial
+          changed = true
+          break
+        end
+      end
+    end
+  end
+  return out
 end
 
 -- sum of two envelopes (main moves + peak smoothing). Main point shapes are kept where the smoothing is flat.
@@ -1230,7 +1439,14 @@ local function plan_item(A, kind, mode, prm, oth)
 
   -- 1) gentle peak smoothing first (like a fast compressor before the chain); the rest works on the smoothed signal
   local smooth_pts, smooth_n = nil, 0
-  if prm.smooth and mode ~= MODE_ITEM then smooth_pts, smooth_n = smooth_peaks(A, prm) end
+  -- A0 = the original signal (smooth_peaks changes A in place), used to measure the final envelope
+  local A0 = A
+  if prm.smooth and mode ~= MODE_ITEM then
+    local pk, tp, pw, kp = {}, {}, {}, {}
+    for i = 1, A.H do pk[i], tp[i], pw[i], kp[i] = A.pk[i], A.tp[i], A.pw[i], A.kp[i] end
+    A0 = setmetatable({ pk = pk, tp = tp, pw = pw, kp = kp }, { __index = A })
+    smooth_pts, smooth_n = smooth_peaks(A, prm, oth)
+  end
   local cur = smooth_pts and measure(A, nil, nil) or pre
   local maxP = cur[ptype]
   local Mpre = cur[mtype]
@@ -1272,6 +1488,12 @@ local function plan_item(A, kind, mode, prm, oth)
   -- The two layers add up in the final envelope.
   local stype = (ltype == "lufs_i") and "lufs_m" or ltype
   local pramp = math.max(0.0005, prm.smooth_ramp / 1000)
+  local prel  = math.max(pramp, (oth.peak_release_ms or 30) / 1000)
+  local pcap  = math.max(0.5, math.abs(oth.peak_max_db or 6))
+  local slope = slope_s(oth)                          -- dB / s, fastest move of the level layer (attack)
+  local rmult = math.max(1, oth.release_mult or 1)    -- release = rmult x slower than the attack
+  local rramp = ramp * rmult
+  local simp_eps = clamp(oth.simplify_db or 0.5, 0, 3) -- envelope simplification tolerance (dB)
 
   local function flat(v)
     local t = {}
@@ -1280,57 +1502,71 @@ local function plan_item(A, kind, mode, prm, oth)
   end
 
   -- peak layer. base_db[i] = gain already applied at hop i (loudest over the hop)
+  -- Depth capped at Peak dip max: what is left over the limit is taken off the overall gain (refine loop).
   local function peak_layer(base_db)
     local regions, cur = {}, nil
     for i = 1, A.H do
       local need = limit - (pser[i] + base_db[i])
       if need < 0 then
         local s, e = A.t[i], math.min(A.t[i] + A.hop, A.len)
-        if cur and s - cur.e <= 2 * pramp then
-          cur.e = e; cur.d = math.min(cur.d, need)
+        local d = math.max(math.floor(need * 10) / 10, -pcap) -- round down: safely under the limit
+        if cur and s <= cur.e + 1e-9 then
+          cur.e = e; cur.d = math.min(cur.d, d)
         else
-          cur = { s = s, e = e, d = need }
+          cur = { s = s, e = e, d = d }
           regions[#regions + 1] = cur
         end
+      else
+        cur = nil
       end
     end
-    if #regions == 0 then return {}, 0 end
-    local pts = {}
-    local function add(t, d)
-      t = clamp(t, 0, A.len)
-      if #pts > 0 and t <= pts[#pts].t + 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
-      pts[#pts + 1] = { t = t, db = d, shape = 0, tension = 0 }
-    end
-    for _, rg in ipairs(regions) do
-      local d = math.floor(rg.d * 10) / 10 -- round down: safely under the limit
-      add(rg.s - pramp, 0); add(rg.s, d); add(rg.e, d); add(rg.e + pramp, 0)
-    end
-    return pts, #regions
+    return peak_dip_points(A, regions, pramp, prel, slope)
   end
 
   -- level layer, loudness dips: regions where the (spike-free) loudness is over the threshold
+  -- over-spec detection with hysteresis: enter above Tolerance, leave below (Tolerance - Hysteresis)
+  local tol, hyst = oth.tolerance, math.max(0, oth.hysteresis or 0)
+  local function over_spec(s, b)
+    local need, on = {}, false
+    for i = 1, A.H do
+      local n = 0
+      if A.act[i] then
+        local x = thr - (s[i] + b)
+        if on then on = x < -tol + hyst else on = x < -tol end
+        if on then n = math.min(0, x) end
+      else
+        on = false
+      end
+      need[i] = n
+    end
+    return need
+  end
+
+  -- attack / release ramps of a block dip: Ramp (Tension), lengthened so no move is faster than Max slope
+  local function att_len(d) return math.max(ramp, math.abs(d) / slope) end
+  local function rel_len(d) return math.max(rramp, math.abs(d) * rmult / slope) end
+
   local function dip_points(b, env_base, gpow)
-    local s = loud_series(A, stype, gpow)
+    local need = over_spec(loud_series(A, stype, gpow), b)
     local regions, cur = {}, nil
     for i = 1, A.H do
-      if A.act[i] then
-        local need = thr - (s[i] + b)
-        if need < -oth.tolerance then
-          local s0, e0 = A.t[i], math.min(A.t[i] + A.hop, A.len)
-          if cur and s0 <= cur.e + 1e-9 then
-            cur.e = math.max(cur.e, e0); cur.need = math.min(cur.need, need)
-          else
-            cur = { s = s0, e = e0, need = need }
-            regions[#regions + 1] = cur
-          end
+      if need[i] < 0 then
+        local s0, e0 = A.t[i], math.min(A.t[i] + A.hop, A.len)
+        if cur and s0 <= cur.e + 1e-9 then
+          cur.e = math.max(cur.e, e0); cur.need = math.min(cur.need, need[i])
+        else
+          cur = { s = s0, e = e0, need = need[i] }
+          regions[#regions + 1] = cur
         end
+      else
+        cur = nil
       end
     end
-    -- Cycles: merge dips closer than Cycles x Window. Tension: ramp length / curve.
+    -- Cycles: merge dips closer than Cycles x Window (or whose ramps would overlap)
     local merged = {}
     for _, r in ipairs(regions) do
       local last = merged[#merged]
-      if last and (r.s - last.e <= gap or r.s - ramp <= last.e + ramp) then
+      if last and (r.s - last.e <= gap or r.s - att_len(r.need) <= last.e + rel_len(last.need)) then
         last.e = math.max(last.e, r.e); last.need = math.min(last.need, r.need)
       else
         merged[#merged + 1] = { s = r.s, e = r.e, need = r.need }
@@ -1345,17 +1581,79 @@ local function plan_item(A, kind, mode, prm, oth)
         if #pts > 0 and math.abs(pts[#pts].t - t) < 1e-6 then pts[#pts].db = math.min(pts[#pts].db, d); return end
         pts[#pts + 1] = { t = t, db = d, shape = sh or 0, tension = tn or 0 }
       end
-      if #regions == 0 or regions[1].s - ramp > 0.0005 then add(0, env_base) end
+      if #regions == 0 or regions[1].s - att_len(regions[1].need) > 0.0005 then add(0, env_base) end
       for _, r in ipairs(regions) do
         local v = env_base + r.need
-        if r.s - ramp > 0.0005 then add(r.s - ramp, env_base, shape, ten); add(r.s, v)
+        local ra, rr = att_len(r.need), rel_len(r.need)
+        if r.s - ra > 0.0005 then add(r.s - ra, env_base, shape, ten); add(r.s, v)
         else add(0, v) end
-        if r.e + ramp < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + ramp, env_base)
+        if r.e + rr < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + rr, env_base)
         else add(len, v) end
       end
       if pts[#pts].t < len - 0.0005 then add(len, env_base) end
     end
     return pts, #regions
+  end
+
+  -- level layer, curve dips: a gain computer drawn as points.
+  --  want  = reduction needed at each hop (hysteresis), short gaps (Cycles x Window) bridged
+  --  slew  = never faster than the attack slope going down (look-ahead: down BEFORE the loud part)
+  --          and the release slope coming back up, always at least as deep as needed
+  --  then the dips under Min dip are dropped and the curve is simplified to a few points.
+  local function curve_points(b, env_base, gpow)
+    local need = over_spec(loud_series(A, stype, gpow), b)
+    local H = A.H
+    -- need[j] is for the window centred on hop j: every hop of that window gets at least that reduction,
+    -- otherwise the less reduced hops around keep the window over spec
+    local n = (stype == "rms") and n_win(A) or ((stype == "lufs_s") and n_hops(A, 3.0) or n_hops(A, 0.4))
+    n = math.min(n, H)
+    local a0 = math.floor((n - 1) / 2)
+    local want = {}
+    for i = 1, H do want[i] = 0 end
+    for j = 1, H do
+      local v = need[j]
+      if v < 0 then
+        local lo = j - a0
+        local hi = lo + n - 1
+        if lo < 1 then hi = hi + (1 - lo); lo = 1 end -- same clamping as win_series
+        if hi > H then lo = lo - (hi - H); hi = H end
+        if lo < 1 then lo = 1 end
+        for k = lo, hi do if v < want[k] then want[k] = v end end
+      end
+    end
+    -- Cycles: bridge gaps shorter than Cycles x Window between two dips (straight line between their edges)
+    local gapN = math.max(0, round(math.max(0, prm.cycles) * A.win / A.hop))
+    local last = nil
+    for i = 1, H do
+      if want[i] < 0 then
+        if last and i - last > 1 and i - last - 1 <= gapN then
+          local a, c = want[last], want[i]
+          for k = last + 1, i - 1 do want[k] = a + (c - a) * (k - last) / (i - last) end
+        end
+        last = i
+      end
+    end
+    -- slew limits (dB per hop). Tension: 0 = slow ramps, 1 = fastest allowed by Max slope
+    local att = slope * (0.25 + 0.75 * ten) * A.hop
+    local rel = att / rmult
+    local g, prev = {}, 0
+    for i = 1, H do prev = math.min(want[i], prev + rel); g[i] = prev end   -- release (forward)
+    prev = 0
+    for i = H, 1, -1 do prev = math.min(g[i], prev + att); g[i] = prev end  -- attack / look-ahead (backward)
+    -- number of dips (for the report)
+    local runs = 0
+    for k = 1, H do if g[k] < -0.01 and (k == 1 or g[k - 1] >= -0.01) then runs = runs + 1 end end
+    if runs == 0 then return {}, 0 end
+    local raw = { { t = 0, db = g[1] } }
+    for k = 1, H do
+      local t = A.t[k] + A.hop * 0.5
+      if t > 0 and t < A.len then raw[#raw + 1] = { t = t, db = g[k] } end
+    end
+    raw[#raw + 1] = { t = A.len, db = g[H] }
+    local simp = simplify_points(raw, math.max(0.1, simp_eps))
+    local pts = {}
+    for _, p in ipairs(simp) do pts[#pts + 1] = { t = p.t, db = env_base + p.db, shape = 0, tension = 0 } end
+    return pts, runs
   end
 
   -- level layer, Ride: relative gain per hop bringing each syllable toward the file's median level
@@ -1377,6 +1675,16 @@ local function plan_item(A, kind, mode, prm, oth)
         d = clamp(d * amt, -mcut, mboost)
       end
       want[i] = d
+    end
+    -- silences keep the gain of the word before (the first word's gain before it): no move back to 0 dB
+    -- between two words, the change to the next word's gain is made in the silence (see below)
+    local first
+    for i = 1, A.H do if A.act[i] then first = want[i] break end end
+    if first then
+      local hold = first
+      for i = 1, A.H do
+        if A.act[i] then hold = want[i] else want[i] = hold end
+      end
     end
     -- segments of similar gain
     local step = math.max(0.25, oth.tolerance)
@@ -1432,12 +1740,23 @@ local function plan_item(A, kind, mode, prm, oth)
       for k = 2, #fin do
         local a, c = fin[k - 1], fin[k]
         local tb = A.t[c.s]
-        if c.v < a.v then -- going down: be down when the louder part starts
-          local r = math.min(ramp, (tb - A.t[a.s]) * 0.5)
+        local down = c.v < a.v
+        -- ramp: Ramp (Tension) for the attack, Release x longer coming back up, never faster than Max slope
+        local dv = math.abs(c.v - a.v)
+        local r = down and math.max(ramp, dv / slope) or math.max(rramp, dv * rmult / slope)
+        -- silence just before the new segment: the whole change happens in it, whatever its direction
+        local sil = 0
+        local j = c.s - 1
+        while j >= a.s and not A.act[j] do sil = sil + A.hop; j = j - 1 end
+        local last_t = pts[#pts].t
+        if down or sil > 0 then -- be at the new gain when the new part starts
+          r = math.min(r, math.max(sil, (tb - A.t[a.s]) * 0.5), tb - last_t - 0.001)
+          r = math.max(r, 0.001)
           add(tb - r, env_base + a.v, shape, ten); add(tb, env_base + c.v)
-        else              -- going up: start rising when the louder part ends
-          local r = math.min(ramp, (math.min(A.t[c.e] + A.hop, len) - tb) * 0.5)
-          add(tb, env_base + a.v, shape, -ten); add(tb + r, env_base + c.v)
+        else                    -- going up inside the speech: start rising when the louder part ends
+          r = math.min(r, (math.min(A.t[c.e] + A.hop, len) - tb) * 0.5)
+          r = math.max(r, 0.001)
+          add(math.max(tb, last_t + 0.001), env_base + a.v, shape, -ten); add(math.max(tb, last_t + 0.001) + r, env_base + c.v)
         end
       end
       if pts[#pts].t < len - 0.0005 then add(len, env_base + fin[#fin].v) end
@@ -1463,6 +1782,8 @@ local function plan_item(A, kind, mode, prm, oth)
       L, moving = {}, 0
     elseif ride then
       L, moving = ride_points(env_base, gpow0)
+    elseif oth.curve_env then
+      L, moving = curve_points(b, env_base, gpow0)
     else
       L, moving = dip_points(b, env_base, gpow0)
     end
@@ -1473,27 +1794,56 @@ local function plan_item(A, kind, mode, prm, oth)
     local _, gL = hop_gains(A, item_db, L)
     local P, pn = peak_layer(gL)
     local pts = (#P > 0) and combine_points(L, P, A.len) or L
-    local g, gp = hop_gains(A, item_db, pts)
-    return { item_db = item_db, points = pts, dips = moving, peak_n = pn, post = measure(A, g, gp) }
+    -- 4) peak smoothing dips added here, so the whole envelope is simplified and measured at once
+    if smooth_pts then pts = combine_points(pts, smooth_pts, A.len) end
+    -- whole envelope simplified (only ever more reduction, never less: peaks stay under the limit,
+    -- the refine loop below puts the level back on target)
+    if simp_eps > 0 and #pts > 2 then pts = simplify_points(pts, simp_eps) end
+    -- measured on the original (unsmoothed) signal: the envelope now carries the smoothing too
+    local g, gp = hop_gains(A0, item_db, pts)
+    return { item_db = item_db, points = pts, dips = moving, peak_n = pn, post = measure(A0, g, gp) }
   end
 
   local plan = build(base)
   if mode ~= MODE_ITEM then
-    -- refine the overall gain so the measured metric lands on target
-    for _ = 1, 8 do
+    -- refine the overall gain so the measured metric lands on target.
+    -- The envelope can jump when the gain changes (dips appearing / merging, Ride segments): once the
+    -- target is bracketed, bisect; the plan kept is the closest to target among those under the peak limit.
+    local function safe(pl) return pl.post[ptype] - limit <= 0.02 end
+    local function err(pl) return math.abs(target - pl.post[mtype]) end
+    local best = safe(plan) and plan or nil
+    local below, above -- gains whose result is under / over the target
+    for _ = 1, 14 do
       local d = target - plan.post[mtype]
-      if math.abs(d) < 0.05 then break end
-      local nb = math.min(base + d, cap)
+      -- peaks the capped peak dips (Peak dip max) couldn't bring under the limit: the overall gain
+      -- gets a ceiling (kept for the next iterations, so loudness can't push it back up)
+      local over = plan.post[ptype] - limit
+      if over > 0.02 then
+        cap = math.min(cap, base - over - 0.05)
+      elseif d > 0 then
+        below = math.max(below or -math.huge, base)
+      else
+        above = math.min(above or math.huge, base)
+      end
+      if math.abs(d) < 0.05 and over <= 0.02 then break end
+      local nb = base + d
+      if below and above then
+        if above - below < 0.02 then break end
+        nb = (below + above) * 0.5
+      end
+      nb = math.min(nb, cap)
       if math.abs(nb - base) < 0.01 then break end
       local np = build(nb)
       -- raising the gain only helps if the metric follows; when the peak limit eats the extra gain
       -- (too much crest factor for the spec), keep the previous plan instead of pumping the quiet parts
-      if nb > base and (np.post[mtype] - plan.post[mtype]) < 0.5 * (nb - base) then break end
+      -- (1/3: the peak dips release slowly, they keep a bit more of each raise than before)
+      if nb > base and not (below and above) and (np.post[mtype] - plan.post[mtype]) < (nb - base) / 3 then break end
       base, plan = nb, np
+      if safe(plan) and (not best or err(plan) < err(best)) then best = plan end
     end
+    if best then plan = best end
   end
   -- add the peak smoothing dips to the envelope
-  if smooth_pts then plan.points = combine_points(plan.points, smooth_pts, A.len) end
   plan.smooth_n = smooth_n + (plan.peak_n or 0)
   -- Both mode: a gain the envelope applies to the whole file belongs to the item volume.
   -- Shift so the envelope's highest point is 0 dB (envelope = relative moves only), drop it if flat.
@@ -2600,6 +2950,13 @@ local function draw_params_panel()
       grid_row("LUFS-I dip above", "i_dip_above"); o.i_dip_above = clamp(slider("##i_dip_above", o.i_dip_above, 0, 12, "%.1f LU", "i_dip_above"), 0, 20)
       grid_row("Peak ceiling", "ceiling");    o.ceiling = clamp(slider("##ceiling", o.ceiling, -12, 0, "%.1f", "ceiling"), -60, 0)
       grid_row("Ramp", "ramp_ms");            o.ramp_ms = clamp(slider("##ramp_ms", o.ramp_ms, 0, 200, "%.0f ms", "ramp_ms"), 0, 1000)
+      grid_row("Curve envelope", "curve_env"); o.curve_env = check("##curve", o.curve_env, "curve_env")
+      grid_row("Max slope", "max_slope");     o.max_slope = clamp(slider("##max_slope", o.max_slope, 0.5, 10, "%.1f dB/10ms", "max_slope"), 0.1, 50)
+      grid_row("Release", "release_mult");    o.release_mult = clamp(slider("##release_mult", o.release_mult, 1, 5, "x %.1f", "release_mult"), 1, 10)
+      grid_row("Hysteresis", "hysteresis");   o.hysteresis = clamp(slider("##hysteresis", o.hysteresis, 0, 3, "%.1f dB", "hysteresis"), 0, 6)
+      grid_row("Peak dip max", "peak_max_db"); o.peak_max_db = clamp(slider("##peak_max_db", o.peak_max_db, 1, 12, "%.1f dB", "peak_max_db"), 0.5, 24)
+      grid_row("Peak release", "peak_release_ms"); o.peak_release_ms = clamp(slider("##peak_release_ms", o.peak_release_ms, 5, 100, "%.0f ms", "peak_release_ms"), 1, 500)
+      grid_row("Simplify", "simplify_db");    o.simplify_db = clamp(slider("##simplify_db", o.simplify_db, 0, 2, "%.2f dB", "simplify_db"), 0, 3)
       grid_row("Loudness keeps peak", "rms_keeps_peak"); o.rms_keeps_peak = check("##keeps", o.rms_keeps_peak, "rms_keeps_peak")
       grid_row("Mono as dual mono", "mono_dual"); o.mono_dual = check("##dual", o.mono_dual, "mono_dual")
       grid_row("QC markers", "qc_markers"); o.qc_markers = check("##qcmk", o.qc_markers, "qc_markers")
