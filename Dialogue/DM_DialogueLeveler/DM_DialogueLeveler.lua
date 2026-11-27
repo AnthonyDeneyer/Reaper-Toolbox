@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.2.0
+-- @version 1.4.0
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.2.0"
+local VERSION      = "1.4.0"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -114,11 +114,19 @@ local TIPS = {
   smooth_ramp = "Attack / release of each peak dip (ms).\n\nShort (1-3 ms) = only the transient is touched but can click on low sounds. Longer (5-10 ms) = smoother, takes a bit of the syllable with it.",
   i_dip_above = "LUFS-I categories only (dialogue).\n\nThe overall gain brings the integrated loudness on target; words whose LUFS-M goes more than this above the target get an envelope dip.\ne.g. target -21 and 4: dips on words above -17 LUFS-M.",
   rms_keeps_peak = "Ticked: Level Loudness levels loudness AND peaks in one pass. The file goes to the loudness target while staying under the category's Peak spec: passages that would go over get a dip (Envelope / Both) or the gain is limited (Item).\nUnticked: only the 'Ceiling' is respected.",
+  plan_chain = "Level Peaks / Loudness / Auto Level: plan the envelope and the gain on the item AS IT COMES OUT of the chain (take FX, track FX, folders, master), not on the raw file.\n\ne.g. a plosive your EQ removes no longer holds the gain down, a de-esser or a fader is taken into account.\n\nEach item is rendered once through the chain (REAPER render, a temporary file deleted right after), quietly enough that the limiters / clippers of the chain don't work: they stay a safety net. Slower (one render per batch).\nTick Measure via master too, to check and correct the final level at the master.",
+  chain_drive = "How much the chain correction may push an item into the limiters / clippers of your chain (dB).\n\n- 0: the limiters stay a safety net. If raising an item only makes them work, the raise is given back and the item stays QUIET.\n- 2-3: they may shave the few peaks the envelope can't remove (a plosive, a hard consonant).\n\nMeasured: the tool raises the item, re-measures at the master and checks how much of the raise the chain ate.",
   dry_max_corr = "Maximum gain change (dB, up or down) the chain correction may apply to an item after leveling.\n\nThe correction is meant to compensate what your chain does to the level (EQ, compressor, limiter: a few dB). When the target needs more than this, the item is flagged instead of being pushed hard into the limiters (which would crush it).",
   dry_run = "Measure through the WHOLE processing chain - take FX, track FX, folders and the master - with REAPER's own dry run render, instead of the raw item.\n\n- Analyze / Auto Analyze: the values are the ones of what you hear at the master.\n- Level / Auto Level: after leveling, the items are measured through the chain and their item volume is corrected (up to 2 correction passes + a check), e.g. when a limiter or compressor changes the loudness. Each correction pass is its own undo point.\n\nEach item is rendered alone, with its own channel count (mono files as mono). Your render settings are restored after each measurement. True peak is REAPER's when available, otherwise estimated from the tool's true peak shifted by the change of the sample peak through the chain.\nSlower: about 2 s per batch of 40 items + 0.2 s per item, per pass.",
   qc_markers = "After each Analyze / Auto Analyze, every out-of-spec item gets a project marker at its start, named with its status, e.g.\n  QC QUIET -11.0 LU | LUFS-M -23.0 (target -12, -3/+3) | Projected | vo_..._01.wav\n\nTo check afterwards or to report to the client. Colored like the status.\n- Auto modes: an item whose name matches no category gets a 'QC NO CATEGORY' marker (purple).\n- The analyzed items' old QC markers are replaced (an item back in spec loses its marker).\n- Markers of items not analyzed stay.\n- 'Clear QC markers' (results area) removes them all.\n- Only markers starting with 'QC ' are touched.",
+  qc_muffled = "Flags MUFFLED files (dull, band-limited, over-cleaned in RX...).\n\nMeasures the share of energy above 5 kHz in the active parts of the file (the 'HF' value, dB vs total energy) and compares it to the other files of the same category in the same run.\nShown in the 'Issues' column and as a QC marker. Nothing is changed in the file.",
+  muffle_db = "A file is MUFFLED when its HF value is this many dB below the median of its category (in the same Analyze / Level run, at least 4 files of the category).\n\nLower = more sensitive.",
+  muffle_abs = "A file is MUFFLED anyway when its HF value is under this level (dB), even alone in its category.\n\nTypical clean close-mic dialogue: about -15 to -30 dB. Band-limited at 4 kHz (phone, heavy low-pass): under -40 dB.\nCheck the HF column of Analyze Full on your own files to tune it.",
+  qc_clipping = "Flags CLIPPED files: runs of 3+ identical samples at the file's own peak (flat tops).\n\nAlso finds files that clipped at recording and were normalized down afterwards. Shown in the 'Issues' column and as a QC marker. Nothing is changed in the file.",
+  clip_events = "Number of flat runs needed to flag a file as CLIPPED.\n\n1 = any flat top. Higher ignores one isolated sample run.",
   mono_dual = "Measures mono files as dual mono (+3 LU), like some meters do.\n\nSet it so values match the client's QC tool. Off by default (BS.1770: mono = one channel).",
   search = "Filter on take names, used by 'Filter Takes'.\n\nSpace separated terms, all required, case-insensitive.\n'a|b' = a or b, '-word' = exclude.\ne.g. 'vo laugh'  /  'effort hard|heavy'  /  'dialog -menu'\nFilled automatically by the category's 'Name match'.",
+  relevel_oos = "Re-level only the items the results table shows OUT OF SPEC (LOUD / QUIET / PEAK OVER), from the latest Analyze or Level of each item.\n\n- Items never leveled are leveled as usual.\n- Leveled items in spec are kept as they are.\n- Leveled items without analysis data are skipped: run Analyze (or Auto Analyze) first.\n\nRecording issues (MUFFLED / CLIPPED) don't count: leveling can't fix them.",
   relevel = "Ticked: every selected item is (re)leveled.\nUnticked: items already leveled by the tool are skipped. Handy to work in batches over thousands of files without redoing what's done.",
   mode = "What the tool changes.\n\n- Item: item volume only, the whole file goes up / down (good for short efforts).\n- Envelope: take volume envelope only (base level + dips, boost limited to +6 dB).\n- Both: item volume for the overall gain + envelope dips on what goes over. Closest to hand leveling.",
   analyze_max = "Measures each selected item (item volume + envelope included) against the category: peak, loudness (category's measurement), distance to target and status OK / LOUD / QUIET / PEAK OVER.",
@@ -217,7 +225,14 @@ local function default_specs()
       mono_dual      = false,
       dry_run        = false,
       dry_max_corr   = 6,
+      chain_drive    = 0,
+      plan_chain     = true,
       qc_markers     = true,
+      qc_muffled     = true,
+      muffle_db      = 8,
+      muffle_abs     = -38,
+      qc_clipping    = true,
+      clip_events    = 3,
     },
   }
 end
@@ -284,7 +299,14 @@ local OTHER_KEYS = {
   { "mono_dual",      "mono files measured as dual mono (+3 LU)" },
   { "dry_run",        "measure through the whole chain up to the master (REAPER dry run, slower)" },
   { "dry_max_corr",   "max gain change (dB) the chain correction may apply to an item" },
+  { "plan_chain",     "leveling is planned on each item rendered through its whole chain (EQ, FX, master)" },
+  { "chain_drive",    "dB the chain correction may push an item into the limiters of the chain (0 = never)" },
   { "qc_markers",     "Analyze puts a marker with the status on every out-of-spec item" },
+  { "qc_muffled",     "flag muffled files (little energy above 5 kHz)" },
+  { "muffle_db",      "MUFFLED when this many dB below the median of its category" },
+  { "muffle_abs",     "MUFFLED anyway under this HF level (dB, energy above 5 kHz vs total)" },
+  { "qc_clipping",    "flag clipped files (flat runs of samples at the file's peak)" },
+  { "clip_events",    "CLIPPED from this many flat runs" },
 }
 
 local TOML_HEADER = [==[
@@ -449,7 +471,7 @@ local function specs_from_toml(root)
   for k, v in pairs(def.other) do
     local x = root.other[k]
     if x ~= nil and type(x) ~= type(v) then warns[#warns + 1] = "[other] " .. k .. ": wrong type, default used" end
-    specs.other[k] = (type(x) == type(v)) and x or v
+    if type(x) == type(v) then specs.other[k] = x else specs.other[k] = v end -- ('and/or' would turn false into the default)
   end
   for k in pairs(root.other) do if def.other[k] == nil then warns[#warns + 1] = "[other] unknown key '" .. k .. "'" end end
   for i, pr in ipairs(root.preset) do
@@ -527,7 +549,7 @@ local function load_legacy_lua()
     end
   end
   local o = type(t.other) == "table" and t.other or {}
-  for k, v in pairs(def.other) do specs.other[k] = (type(o[k]) == type(v)) and o[k] or v end
+  for k, v in pairs(def.other) do if type(o[k]) == type(v) then specs.other[k] = o[k] else specs.other[k] = v end end
   if #specs.order == 0 then return nil end
   return specs
 end
@@ -572,6 +594,7 @@ local S = {
   proj     = reaper.GetExtState(EXT, "proj"),
   mode     = tonumber(reaper.GetExtState(EXT, "mode")) or MODE_BOTH,
   relevel  = reaper.GetExtState(EXT, "relevel") ~= "0",
+  relevel_oos = reaper.GetExtState(EXT, "relevel_oos") == "1",
   search   = reaper.GetExtState(EXT, "search"),
   job      = nil,
   results  = nil,
@@ -602,6 +625,7 @@ local function save_ui_state()
   reaper.SetExtState(EXT, "proj", S.proj or "", true)
   reaper.SetExtState(EXT, "mode", tostring(S.mode), true)
   reaper.SetExtState(EXT, "relevel", S.relevel and "1" or "0", true)
+  reaper.SetExtState(EXT, "relevel_oos", S.relevel_oos and "1" or "0", true)
   reaper.SetExtState(EXT, "search", S.search or "", true)
 end
 
@@ -812,7 +836,22 @@ local function proxy_item(item)
   return tmp
 end
 
-local function analyze_item(item, window_ms, want_tp, mono_dual)
+-- QC: muffled = little energy above HF_FREQ (4th order high-pass), clipped = flat runs at the file's peak
+local HF_FREQ   = 5000
+local CLIP_RUN  = 3      -- identical consecutive samples = one flat top
+local CLIP_EPS  = 2e-6   -- "identical" (a few 24-bit LSB)
+local CLIP_MIN  = 0.05   -- ignore flat runs in quiet parts (digital silence, DC)
+local CLIP_NEAR = 0.98   -- a flat top counts when it is at the file's peak (also after normalization)
+
+local function hp_coefs(sr, f)
+  local w0 = 2 * math.pi * f / sr
+  local cw, al = math.cos(w0), math.sin(w0) / (2 * 0.7071)
+  local a0 = 1 + al
+  return { b0 = (1 + cw) / 2 / a0, b1 = -(1 + cw) / a0, b2 = (1 + cw) / 2 / a0, a1 = -2 * cw / a0, a2 = (1 - al) / a0 }
+end
+
+-- qc_only: only what the recording QC needs (peaks, power, HF, flat tops), no K-weighting: faster
+local function analyze_item(item, window_ms, want_tp, mono_dual, want_hf, qc_only)
   local take = reaper.GetActiveTake(item)
   if not take or reaper.TakeIsMIDI(take) then return nil end
   local len   = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
@@ -863,6 +902,18 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
   local C1, C2, C3, C4 = TP_COEF[1], TP_COEF[2], TP_COEF[3], TP_COEF[4]
   local kmul = (nch == 1 and mono_dual) and 2 or 1
 
+  -- QC state: HF energy (two cascaded biquads per channel), flat runs per channel
+  local hf_ok = want_hf and sr > 2.2 * HF_FREQ
+  local hc = hp_coefs(sr, HF_FREQ)
+  local hb0, hb1, hb2, hfa1, hfa2 = hc.b0, hc.b1, hc.b2, hc.a1, hc.a2
+  local u1, u2, v1, v2, w1, w2 = {}, {}, {}, {}, {}, {}
+  local cprev, crun, clips = {}, {}, {}
+  for c = 1, nch do
+    u1[c], u2[c], v1[c], v2[c], w1[c], w2[c] = 0, 0, 0, 0, 0, 0
+    cprev[c], crun[c] = 0, 0
+  end
+  local hhf, cur_hf = {}, 0
+
   local hpk, htp, hpow, hk, hcnt = {}, {}, {}, {}, {}
   local h, in_hop, cur_pk, cur_tp, cur_pow, cur_k = 1, 0, 0, 0, 0, 0
   local run_max = 0
@@ -889,17 +940,38 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
     end
     local idx = 1
     for _ = 1, n do
-      local fpk, fpow, fk = 0, 0, 0
+      local fpk, fpow, fk, fhf = 0, 0, 0, 0
       rpos = (rpos + 1) % 12
       for c = 1, nch do
         local s = b[idx]; idx = idx + 1
+        -- flat tops (clipping): identical consecutive samples, away from silence
+        local d = s - cprev[c]
+        if (s > CLIP_MIN or s < -CLIP_MIN) and d < CLIP_EPS and d > -CLIP_EPS then
+          local rl = crun[c] + 1
+          crun[c] = rl
+          if rl == CLIP_RUN - 1 then clips[#clips + 1] = s < 0 and -s or s end
+        else
+          crun[c] = 0
+        end
+        cprev[c] = s
+        -- energy above HF_FREQ (muffled)
+        if hf_ok then
+          local p = hb0 * s + hb1 * u1[c] + hb2 * u2[c] - hfa1 * v1[c] - hfa2 * v2[c]
+          local q = hb0 * p + hb1 * v1[c] + hb2 * v2[c] - hfa1 * w1[c] - hfa2 * w2[c]
+          u2[c] = u1[c]; u1[c] = s
+          v2[c] = v1[c]; v1[c] = p
+          w2[c] = w1[c]; w1[c] = q
+          fhf = fhf + q * q
+        end
         -- K-weighting: shelf then high-pass (direct form I)
-        local y = sb0 * s + sb1 * x1[c] + sb2 * x2[c] - sa1 * y1[c] - sa2 * y2[c]
-        local z = y - 2 * y1[c] + y2[c] - ha1 * z1[c] - ha2 * z2[c]
-        x2[c] = x1[c]; x1[c] = s
-        y2[c] = y1[c]; y1[c] = y
-        z2[c] = z1[c]; z1[c] = z
-        fk = fk + z * z
+        if not qc_only then
+          local y = sb0 * s + sb1 * x1[c] + sb2 * x2[c] - sa1 * y1[c] - sa2 * y2[c]
+          local z = y - 2 * y1[c] + y2[c] - ha1 * z1[c] - ha2 * z2[c]
+          x2[c] = x1[c]; x1[c] = s
+          y2[c] = y1[c]; y1[c] = y
+          z2[c] = z1[c]; z1[c] = z
+          fk = fk + z * z
+        end
         -- true peak (only around loud samples, the rest can't produce the max)
         if want_tp then
           local r = ring[c]
@@ -924,16 +996,19 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
       if fpk > cur_pk then cur_pk = fpk end
       cur_pow = cur_pow + fpow * inv_nch
       cur_k = cur_k + fk * kmul
+      cur_hf = cur_hf + fhf * inv_nch
       in_hop = in_hop + 1
       if in_hop >= hopN then
         hpk[h], htp[h], hpow[h], hk[h], hcnt[h] = cur_pk, math.max(cur_tp, cur_pk), cur_pow, cur_k, in_hop
-        h = h + 1; in_hop, cur_pk, cur_tp, cur_pow, cur_k = 0, 0, 0, 0, 0
+        hhf[h] = cur_hf
+        h = h + 1; in_hop, cur_pk, cur_tp, cur_pow, cur_k, cur_hf = 0, 0, 0, 0, 0, 0
       end
     end
     pos = pos + n
   end
   if in_hop > 0 then
     hpk[h], htp[h], hpow[h], hk[h], hcnt[h] = cur_pk, math.max(cur_tp, cur_pk), cur_pow, cur_k, in_hop
+    hhf[h] = cur_hf
   else
     h = h - 1
   end
@@ -953,7 +1028,12 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
     t = {}, pk = {}, tp = {}, pw = {}, kp = {}, cnt = {}, act = {},
     item_db = to_db(ivol), take_db = tdb,
     env = (env_chunk and env_active) and env or nil,
+    hf = want_hf and {} or nil, hf_ok = hf_ok, sr = sr,
   }
+  -- flat runs at the file's own peak (a clipped file normalized afterwards still has them at its new peak)
+  local nclip = 0
+  for _, a in ipairs(clips) do if a >= run_max * CLIP_NEAR then nclip = nclip + 1 end end
+  A.clips = nclip
   -- "pre" values = raw take audio + take volume (what the tool's gains act on)
   for i = 1, H do
     A.t[i]   = t0 + (i - 1) * hop
@@ -962,6 +1042,7 @@ local function analyze_item(item, window_ms, want_tp, mono_dual)
     A.pw[i]  = hpow[i] * tpow
     A.kp[i]  = hk[i] * tpow
     A.cnt[i] = hcnt[i]
+    if A.hf then A.hf[i] = (hhf[i] or 0) * tpow end
   end
   return A
 end
@@ -1072,6 +1153,19 @@ local function set_activity(A, gate)
   local Ps, Pc = prefix(A, "pw")
   local L = win_series(Ps, Pc, A.H, n_win(A), 0)
   for i = 1, A.H do A.act[i] = L[i] > gate end
+end
+
+-- QC: HF value = energy above HF_FREQ vs total energy (dB) over the active hops (needs set_activity).
+-- -100 = nothing up there (band-limited source), nil = not measured.
+local function hf_level(A)
+  if not A.hf then return nil end
+  if not A.hf_ok then return -100 end
+  local e, t = 0, 0
+  for i = 1, A.H do
+    if A.act[i] then e = e + A.hf[i]; t = t + A.pw[i] end
+  end
+  if t <= 0 then return nil end
+  return e > 0 and math.max(-100, 10 * log10(e / t)) or -100
 end
 
 -- current gains (item volume + take envelope) per hop, for QC
@@ -1859,7 +1953,9 @@ local function plan_item(A, kind, mode, prm, oth)
     for _, pt in ipairs(plan.points) do if math.abs(pt.db) > 0.01 then flat = false break end end
     if flat then plan.points, plan.dips = {}, 0 end
   end
-  plan.clamped = (target - plan.post[mtype]) > 0.5
+  -- 'target not reached' only matters when the result is out of the accepted range (QUIET)
+  local is_peak = mtype == "sample" or mtype == "true"
+  plan.clamped = (target - plan.post[mtype]) > (is_peak and 0.5 or math.max(0.5, -(prm.lo or -0.5) + 0.05))
   plan.padded = is_padded(ltype, A.len)
   plan.target, plan.limit, plan.mtype = target, limit, mtype
   plan.preP, plan.preL = pre[ptype], pre[ltype]
@@ -1993,6 +2089,56 @@ local function row_status(r, prm)
   return "OK", 0x60D060FF
 end
 
+-- QC issues of the rows of one run: MUFFLED (HF value vs the median of the category, or absolute floor)
+-- and CLIPPED (flat tops). Sets r.issues (text or nil), r.hf_med.
+local ISSUE_COLOR = 0xE0C040FF
+local MUFFLE_MIN_N = 4 -- files of a category needed for its median
+
+local function median(l)
+  table.sort(l)
+  local n = #l
+  if n % 2 == 1 then return l[(n + 1) // 2] end
+  return (l[n // 2] + l[n // 2 + 1]) / 2
+end
+
+local function flag_issues(rows, oth)
+  local by = {}
+  for _, r in ipairs(rows) do
+    if not r.skip and r.hf then
+      local k = r.cat or ""
+      by[k] = by[k] or {}
+      by[k][#by[k] + 1] = r.hf
+    end
+  end
+  local med = {}
+  for k, l in pairs(by) do if #l >= MUFFLE_MIN_N then med[k] = median(l) end end
+  for _, r in ipairs(rows) do
+    r.issues, r.hf_med = nil, nil
+    if not r.skip then
+      local list = {}
+      local m = med[r.cat or ""]
+      r.hf_med = m
+      if oth.qc_muffled and r.hf and (r.hf < oth.muffle_abs or (m and r.hf < m - oth.muffle_db)) then
+        list[#list + 1] = "MUFFLED"
+      end
+      if oth.qc_clipping and (r.clips or 0) >= math.max(1, oth.clip_events) then list[#list + 1] = "CLIPPED" end
+      if #list > 0 then r.issues = table.concat(list, " + ") end
+    end
+  end
+end
+
+local function issues_detail(r)
+  local t = {}
+  if r.issues and r.issues:find("MUFFLED") then
+    t[#t + 1] = r.hf <= -100 and "MUFFLED nothing above 5 kHz"
+      or string.format("MUFFLED HF %.0f dB%s", r.hf, r.hf_med and string.format(" (category %.0f)", r.hf_med) or "")
+  end
+  if r.issues and r.issues:find("CLIPPED") then
+    t[#t + 1] = string.format("CLIPPED %d flat tops", r.clips or 0)
+  end
+  return table.concat(t, " + ")
+end
+
 ---------------------------------------------------------------------------------------------------
 -- Background jobs (analysis runs over several defer cycles so the UI stays responsive / cancellable)
 ---------------------------------------------------------------------------------------------------
@@ -2030,6 +2176,28 @@ local function all_audio_items()
   return list
 end
 
+-- latest verdict of each item in the results table: true = out of spec, false = in spec
+-- (status LOUD / QUIET / PEAK OVER, same as the Status column), absent = no data
+local function result_verdicts()
+  local map, R = {}, S.results
+  if not R then return map end
+  for _, r in ipairs(R.rows) do
+    if r.item and not r.skip then
+      local st
+      if R.kind == "level" then
+        if r.postL then
+          local qp = r.cprm or r.prm or R.prm
+          st = row_status({ peak = r.postP, loud = r.postL, len = r.len, prm = qp }, qp)
+        end
+      else
+        st = row_status(r, r.prm or R.prm)
+      end
+      if st then map[r.item] = (st == "LOUD" or st == "QUIET" or st == "PEAK OVER") end
+    end
+  end
+  return map
+end
+
 -- kind: "level" (sub = "peak" | "loud"), "analyze" (sub = "max" | "full" | "auto"),
 --       "auto" (level loudness, category per item). Auto modes take the category of each item from its name.
 local function start_job(kind, sub)
@@ -2043,17 +2211,40 @@ local function start_job(kind, sub)
     if #items == 0 then S.status = "No audio item in the project."; return end
   end
   local skipped = 0
+  local oos_note
   if (kind == "level" or kind == "auto") and not S.relevel then
     local keep = {}
     for _, it in ipairs(items) do if is_leveled(it) then skipped = skipped + 1 else keep[#keep + 1] = it end end
     items = keep
     if #items == 0 then S.status = string.format("All %d items are already leveled (tick 'Re-level Items').", skipped); return end
+  elseif (kind == "level" or kind == "auto") and S.relevel_oos then
+    -- re-level only the leveled items that the results table shows out of spec; never leveled = leveled
+    local verdict = result_verdicts()
+    local keep, in_spec, no_data = {}, 0, 0
+    for _, it in ipairs(items) do
+      if not is_leveled(it) then keep[#keep + 1] = it
+      else
+        local v = verdict[it]
+        if v == true then keep[#keep + 1] = it
+        elseif v == false then in_spec = in_spec + 1
+        else no_data = no_data + 1 end
+      end
+    end
+    items = keep
+    if in_spec + no_data > 0 then
+      oos_note = string.format(" Out of spec only: %d in spec kept as they are%s.", in_spec,
+        no_data > 0 and string.format(", %d leveled without analysis data skipped (run Analyze first)", no_data) or "")
+    end
+    if #items == 0 then
+      S.status = "Nothing to re-level:" .. (oos_note or ""):gsub("^ Out of spec only:", "")
+      return
+    end
   end
   local J = {
     kind = kind, sub = sub, items = items, i = 1, t_start = reaper.time_precise(),
     prm = deep_copy(cur_params()), oth = deep_copy(S.specs.other), mode = S.mode,
     set_name = S.set_name, proj = S.proj,
-    rows = {}, plans = {}, skipped = skipped, silent = 0, scope = scope,
+    rows = {}, plans = {}, skipped = skipped, silent = 0, scope = scope, oos_note = oos_note,
   }
   if auto then
     if kind == "auto" then J.sub = "loud" end
@@ -2078,6 +2269,9 @@ local function start_job(kind, sub)
       return
     end
   end
+  if (kind == "level" or kind == "auto") and J.oth.plan_chain then
+    J.chain, J.phase, J.dry_list, J.di = {}, "chain_render", J.items, 1
+  end
   S.job = J
   S.status = ""
 end
@@ -2101,7 +2295,8 @@ end
 local DRY_ACTION = "43349"
 local DRY_BATCH  = 40 -- ~2 s fixed cost per dry run + ~0.2 s per item: big batches
 local DRY_KEYS   = { lufs_m = "LUFSMMAX", lufs_s = "LUFSSMAX", lufs_i = "LUFSI", rms = "RMSMMAX" }
-local DRY_PASSES = 3 -- leveling: correct, correct what's still off, verify
+local DRY_PASSES = 4 -- leveling: correct, correct / give back what the limiters ate, again, verify
+local CHAIN_EAT_TOL = 0.3 -- dB of a raise lost in the chain before it counts as limiting (soft knees, meter noise)
 local RENDER_KEYS = { "RENDER_SETTINGS", "RENDER_BOUNDSFLAG", "RENDER_NORMALIZE", "RENDER_TAILFLAG", "RENDER_CHANNELS" }
 
 local function dry_run_stats(items)
@@ -2157,6 +2352,168 @@ local function dry_run_stats(items)
   reaper.PreventUIRefresh(-1)
   if err then return nil, err end
   return map
+end
+
+---------------------------------------------------------------------------------------------------
+-- Plan through the chain: each item is rendered through the whole chain (take FX, track FX, folders,
+-- master: "selected media items via master") to a temporary float WAV, and the leveling is planned on
+-- that audio instead of the raw item. An EQ that removes a plosive, a fader, a de-esser... are then seen.
+-- The item is rendered CHAIN_G0 dB down (item volume) with its envelope off, so the limiters / clippers
+-- of the chain don't work during the render: the plan sees the chain as it treats a normal level and
+-- the limiters stay a safety net (what they do at the final level is checked by 'Measure via master').
+---------------------------------------------------------------------------------------------------
+local CHAIN_G0      = -18
+local CHAIN_FORMAT  = "ZXZhdyAAAQ==" -- WAV 32-bit float
+local CHAIN_RENDER  = 42230          -- File: Render project, using the most recent render settings, auto-close render dialog
+local CHAIN_KEYS_S  = { "RENDER_FILE", "RENDER_PATTERN", "RENDER_FORMAT" }
+local CHAIN_KEYS_N  = { "RENDER_ADDTOPROJ", "RENDER_SRATE", "RENDER_DITHER" }
+
+local function chain_dir()
+  local d = reaper.GetResourcePath() .. "/DM_DialogueLeveler_tmp"
+  reaper.RecursiveCreateDirectory(d, 0)
+  return d
+end
+
+local function env_set_active(item, active)
+  local take = reaper.GetActiveTake(item)
+  local env = take and reaper.GetTakeEnvelopeByName(take, "Volume")
+  if not env or reaper.CountEnvelopePoints(env) == 0 then return nil end
+  local _, ch = reaper.GetEnvelopeStateChunk(env, "", false)
+  local was = ch:match("\nACT 1") ~= nil or ch:match("\nACT%s") == nil
+  if was ~= active then
+    if active then ch = ch:gsub("\nACT 0", "\nACT 1", 1) else ch = ch:gsub("\nACT 1", "\nACT 0", 1) end
+    reaper.SetEnvelopeStateChunk(env, ch, false)
+  end
+  return was
+end
+
+-- renders the items through the chain; returns { [item] = file } or nil, error
+local function chain_render(items)
+  local index = {}
+  for i = 0, reaper.CountMediaItems(0) - 1 do index[reaper.GetMediaItem(0, i)] = i end
+  local groups, order = {}, {}
+  for _, it in ipairs(items) do
+    if index[it] then
+      local take = reaper.GetActiveTake(it)
+      local nch = clamp((take and take_channels(take)) or 2, 1, 64)
+      if not groups[nch] then groups[nch] = {}; order[#order + 1] = nch end
+      groups[nch][#groups[nch] + 1] = it
+    end
+  end
+  local map = {}
+  if #order == 0 then return map end
+
+  local saved, saved_s = {}, {}
+  for _, k in ipairs(RENDER_KEYS) do saved[k] = reaper.GetSetProjectInfo(0, k, 0, false) end
+  for _, k in ipairs(CHAIN_KEYS_N) do saved[k] = reaper.GetSetProjectInfo(0, k, 0, false) end
+  for _, k in ipairs(CHAIN_KEYS_S) do local _, v = reaper.GetSetProjectInfo_String(0, k, "", false); saved_s[k] = v end
+  local prev = {}
+  for i = 0, reaper.CountSelectedMediaItems(0) - 1 do prev[#prev + 1] = reaper.GetSelectedMediaItem(0, i) end
+  -- items at the analysis level, envelope off
+  local state = {}
+  for _, it in ipairs(items) do
+    state[it] = { vol = reaper.GetMediaItemInfo_Value(it, "D_VOL"), env = env_set_active(it, false) }
+    reaper.SetMediaItemInfo_Value(it, "D_VOL", 10 ^ (CHAIN_G0 / 20))
+  end
+
+  reaper.PreventUIRefresh(1)
+  local dir = chain_dir()
+  reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 64, true)  -- selected media items via master
+  reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 4, true)
+  reaper.GetSetProjectInfo(0, "RENDER_NORMALIZE", 0, true)
+  reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, true)
+  reaper.GetSetProjectInfo(0, "RENDER_ADDTOPROJ", 0, true)
+  reaper.GetSetProjectInfo(0, "RENDER_SRATE", 0, true)
+  reaper.GetSetProjectInfo(0, "RENDER_DITHER", 0, true)
+  reaper.GetSetProjectInfo_String(0, "RENDER_FILE", dir, true)
+  reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", "dmdl_$tracknumber_$itemnumber", true)
+  reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", CHAIN_FORMAT, true)
+  local err
+  for _, nch in ipairs(order) do
+    local list = groups[nch]
+    table.sort(list, function(a, b) return index[a] < index[b] end)
+    reaper.GetSetProjectInfo(0, "RENDER_CHANNELS", nch, true)
+    reaper.Main_OnCommand(40289, 0)
+    for _, it in ipairs(list) do reaper.SetMediaItemSelected(it, true) end
+    local _, tg = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
+    local files, seen, dup = {}, {}, false
+    for f in (tg or ""):gmatch("[^;]+") do
+      files[#files + 1] = f
+      if seen[f] then dup = true end
+      seen[f] = true
+    end
+    if #files ~= #list or dup then err = "can't name the render files of the items"; break end
+    for _, f in ipairs(files) do os.remove(f) end -- no overwrite prompt
+    reaper.Main_OnCommand(CHAIN_RENDER, 0)
+    for i, it in ipairs(list) do
+      if reaper.file_exists(files[i]) then map[it] = files[i] end
+    end
+  end
+  -- everything back
+  for it, s in pairs(state) do
+    reaper.SetMediaItemInfo_Value(it, "D_VOL", s.vol)
+    if s.env then env_set_active(it, true) end
+  end
+  for _, k in ipairs(RENDER_KEYS) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
+  for _, k in ipairs(CHAIN_KEYS_N) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
+  for _, k in ipairs(CHAIN_KEYS_S) do reaper.GetSetProjectInfo_String(0, k, saved_s[k] or "", true) end
+  reaper.Main_OnCommand(40289, 0)
+  for _, it in ipairs(prev) do
+    if reaper.ValidatePtr2(0, it, "MediaItem*") then reaper.SetMediaItemSelected(it, true) end
+  end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  if err then
+    for _, f in pairs(map) do os.remove(f) end
+    return nil, err
+  end
+  return map
+end
+
+-- analysis of an item from its render through the chain: same result as analyze_item, at the item's level
+local function analyze_rendered(item, file, window_ms, want_tp, mono_dual, want_hf)
+  local src = reaper.PCM_Source_CreateFromFile(file)
+  if not src then return nil end
+  local track = reaper.GetMediaItem_Track(item)
+  local tmp = reaper.AddMediaItemToTrack(track)
+  local tk = reaper.AddTakeToMediaItem(tmp)
+  reaper.SetMediaItemTake_Source(tk, src)
+  reaper.SetMediaItemInfo_Value(tmp, "D_POSITION", reaper.GetMediaItemInfo_Value(item, "D_POSITION"))
+  local slen = reaper.GetMediaSourceLength(src)
+  reaper.SetMediaItemInfo_Value(tmp, "D_LENGTH", slen > 0 and slen or reaper.GetMediaItemInfo_Value(item, "D_LENGTH"))
+  local A = analyze_item(tmp, window_ms, want_tp, mono_dual, want_hf)
+  reaper.DeleteTrackMediaItem(track, tmp)
+  if not A then return nil, "the render can't be read (" .. file .. ")" end
+  local mx = -200
+  for i = 1, A.H do if A.pk[i] > mx then mx = A.pk[i] end end
+  if mx <= -150 then return nil, string.format("the render is silent (%.2f s, kept for checking: %s)", slen, file) end
+  os.remove(file)
+  -- back to the item's own level and identity
+  local take = reaper.GetActiveTake(item)
+  local g, gp = -CHAIN_G0, 10 ^ (-CHAIN_G0 / 10)
+  for i = 1, A.H do
+    A.pk[i], A.tp[i] = A.pk[i] + g, A.tp[i] + g
+    A.pw[i], A.kp[i] = A.pw[i] * gp, A.kp[i] * gp
+    if A.hf then A.hf[i] = A.hf[i] * gp end
+  end
+  A.item, A.take, A.name = item, take, take_name(take)
+  A.len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+  A.item_db = to_db(reaper.GetMediaItemInfo_Value(item, "D_VOL"))
+  A.take_db = to_db(reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
+  local env = reaper.GetTakeEnvelopeByName(take, "Volume")
+  A.env = (env and reaper.CountEnvelopePoints(env) > 0) and env or nil
+  A.chain = true
+  return A
+end
+
+local function chain_render_step(J)
+  local last = math.min(J.di + DRY_BATCH - 1, #J.dry_list)
+  local batch = {}
+  for k = J.di, last do batch[#batch + 1] = J.dry_list[k] end
+  local map, err = chain_render(batch)
+  if not map then J.chain_error = err
+  else for it, f in pairs(map) do J.chain[it] = f end end
+  J.di = last + 1
 end
 
 -- true peak after the chain: REAPER's when available, otherwise ours shifted by the change of the sample peak
@@ -2220,17 +2577,53 @@ local function dry_correct_step(J)
         r.dry = true
       end
       if cur and J.pass < DRY_PASSES then
-        local e = p.target - cur
-        e = math.min(e, p.limit - peak_now)                      -- never over the peak limit at the master
-        -- gain staging: never raise the item above the peak limit at its OWN output either
-        -- (the limiters of the chain must not be used to catch an item that is too hot)
-        e = math.min(e, p.limit - (p.post[p.ptype] + p.corr))
-        e = math.min(e, J.oth.max_boost - (p.item_db + p.corr))  -- nor over the max boost
-        local mc = math.abs(J.oth.dry_max_corr)                   -- nor push the item into the limiters
-        e = clamp(p.corr + e, -mc, mc) - p.corr
+        -- The item may go over the peak limit at its own output (an EQ / fader after it can bring the peak
+        -- back down) as long as the master stays under the limit. What the chain's limiters do is checked
+        -- by measuring: when a raise doesn't come out of the chain (the peak at the master rises less than
+        -- the gain added), the limiters ate it; what they ate beyond 'Chain limiting' is given back.
+        local own_pk = p.post[p.ptype] + p.corr
+        local mc = math.abs(J.oth.dry_max_corr)
+        local drive = math.max(0, J.oth.chain_drive or 0)
+        local note = ""
+        if p.last and p.corr - p.last.corr > 0.05 then
+          local dc = p.corr - p.last.corr
+          local eaten = dc - (peak_now - p.last.peak)
+          if eaten > drive + CHAIN_EAT_TOL then
+            p.chain_cap = p.corr - (eaten - drive)
+            note = string.format(" The chain's limiters ate %.1f of the last %+.1f dB.", eaten, dc)
+          end
+        end
+        p.last = { corr = p.corr, peak = peak_now }
+        local why = {
+          { "loudness target", p.target - cur },
+          { "peak limit at the master", p.limit - peak_now },
+          { "absolute ceiling at the item's own output", J.oth.ceiling - own_pk },
+          { "max boost", J.oth.max_boost - (p.item_db + p.corr) },
+          { "max chain correction", mc - p.corr },
+        }
+        if p.chain_cap then
+          why[#why + 1] = { string.format("chain's limiters (Chain limiting %.1f dB)", drive), p.chain_cap - p.corr }
+        end
+        local by = why[1]
+        for _, w in ipairs(why) do if w[2] < by[2] then by = w end end
+        local e = clamp(p.corr + by[2], -mc, mc) - p.corr
         if math.abs(e) > 0.05 then p.err = e end
+        if r then
+          r.trace = r.trace or {}
+          r.trace[#r.trace + 1] = string.format(
+            "Pass %d: planned peak %.1f (%s), at the master peak %.1f / loud %.1f.%s\n   Correction %+.1f dB, limited by the %s.",
+            J.pass, own_pk, p.A.chain and "through the chain" or "item alone", peak_now, cur, note, e, by[1])
+        end
       end
-      if r and cur then r.clamped = (p.target - cur) > 0.5 and p.err == 0 end
+      if r and cur and J.pass >= DRY_PASSES then
+        r.trace = r.trace or {}
+        r.trace[#r.trace + 1] = string.format("Check: at the master peak %.1f / loud %.1f (item volume %+.1f dB).",
+          peak_now, cur, p.item_db + p.corr)
+      end
+      if r and cur then
+        local lo = (p.mtype == "sample" or p.mtype == "true") and -0.5 or math.min(-0.5, (r.cprm and r.cprm.lo or -0.5) - 0.05)
+        r.clamped = (p.target - cur) > -lo and p.err == 0
+      end
     end
   end
   J.di = last + 1
@@ -2317,7 +2710,12 @@ local function qc_markers(res)
         end
         local cat = r.cat or res.proj
         marks[#marks + 1] = { pos = s, col = col,
-          name = string.format("%s%s %s | %s | %s", QC_PREFIX, st, what, cat or "", r.name or "") }
+          name = string.format("%s%s %s%s | %s | %s", QC_PREFIX, st, what,
+            r.issues and (" | " .. issues_detail(r)) or "", cat or "", r.name or "") }
+      elseif r.issues then
+        -- level in spec, but the recording itself has a problem
+        marks[#marks + 1] = { pos = s, col = ISSUE_COLOR,
+          name = string.format("%s%s | %s | %s", QC_PREFIX, issues_detail(r), r.cat or res.proj or "", r.name or "") }
       end
     end
   end
@@ -2328,20 +2726,152 @@ local function qc_markers(res)
   return #marks
 end
 
+---------------------------------------------------------------------------------------------------
+-- Results kept per project (project ext state, saved with the project). The table always shows the
+-- latest result of each item: a new run of the same kind replaces / adds only its own rows.
+---------------------------------------------------------------------------------------------------
+local RES_KEY  = "results"
+local RES_SKIP = { item = true, take = true, env = true, A = true }
+
+local function item_guid(it)
+  if not (it and reaper.ValidatePtr2(0, it, "MediaItem*")) then return nil end
+  local _, g = reaper.GetSetMediaItemInfo_String(it, "GUID", "", false)
+  return g
+end
+
+-- Lua literal of a table of plain values; category settings (prm / cprm) are stored once in prms
+local function ser(v, out, prms)
+  local t = type(v)
+  if t == "number" then
+    if v ~= v then out[#out + 1] = "0/0"
+    elseif v == math.huge then out[#out + 1] = "1/0"
+    elseif v == -math.huge then out[#out + 1] = "-1/0"
+    elseif math.type(v) == "integer" then out[#out + 1] = tostring(v)
+    else out[#out + 1] = string.format("%.7g", v) end
+  elseif t == "string" then
+    out[#out + 1] = (string.format("%q", v):gsub("\\\n", "\\n")) -- one line (stored in the project file)
+  elseif t == "boolean" then
+    out[#out + 1] = v and "true" or "false"
+  elseif t == "table" then
+    out[#out + 1] = "{"
+    for k, x in pairs(v) do
+      local tk, tx = type(k), type(x)
+      if (tk == "string" or tk == "number") and not RES_SKIP[k]
+         and (tx == "number" or tx == "string" or tx == "boolean" or tx == "table") then
+        out[#out + 1] = "["; ser(k, out); out[#out + 1] = "]="
+        if tx == "table" and prms and (k == "prm" or k == "cprm") then
+          local i = prms.idx[x]
+          if not i then i = #prms.list + 1; prms.list[i] = x; prms.idx[x] = i end
+          out[#out + 1] = "{__prm=" .. i .. "}"
+        else
+          ser(x, out, prms)
+        end
+        out[#out + 1] = ","
+      end
+    end
+    out[#out + 1] = "}"
+  else
+    out[#out + 1] = "nil"
+  end
+end
+
+local function save_results(res)
+  if not res then reaper.SetProjExtState(0, EXT, RES_KEY, ""); return end
+  local rows = {}
+  for _, r in ipairs(res.rows) do
+    local g = item_guid(r.item)
+    if g then r.guid = g; rows[#rows + 1] = r end
+  end
+  local prms = { list = {}, idx = {} }
+  local body, head, pl = {}, {}, {}
+  ser(rows, body, prms)
+  ser({ kind = res.kind, auto = res.auto, sub = res.sub, prm = res.prm, proj = res.proj, set_name = res.set_name,
+        issues_on = res.issues_on, hf_on = res.hf_on, dry = res.dry }, head)
+  ser(prms.list, pl)
+  reaper.SetProjExtState(0, EXT, RES_KEY, "return {head=" .. table.concat(head) .. ",prms=" .. table.concat(pl)
+    .. ",rows=" .. table.concat(body) .. "}")
+end
+
+local function load_results()
+  local ok, s = reaper.GetProjExtState(0, EXT, RES_KEY)
+  if ok == 0 or not s or s == "" then return nil end
+  local f = load(s, "results", "t", {})
+  if not f then return nil end
+  local okc, d = pcall(f)
+  if not okc or type(d) ~= "table" or type(d.rows) ~= "table" or type(d.head) ~= "table" then return nil end
+  local byg = {}
+  for i = 0, reaper.CountMediaItems(0) - 1 do
+    local it = reaper.GetMediaItem(0, i)
+    local g = item_guid(it)
+    if g then byg[g] = it end
+  end
+  local function fixp(t)
+    if type(t) == "table" and t.__prm then return d.prms and d.prms[t.__prm] end
+    return t
+  end
+  local rows = {}
+  for _, r in ipairs(d.rows) do
+    r.item = r.guid and byg[r.guid]
+    if r.item then -- items deleted since are dropped
+      r.prm, r.cprm = fixp(r.prm), fixp(r.cprm)
+      rows[#rows + 1] = r
+    end
+  end
+  if #rows == 0 then return nil end
+  local res = d.head
+  res.rows = rows
+  S.results_id = S.results_id + 1
+  res.id = S.results_id
+  return res
+end
+
+-- same kind of results: the new rows replace the rows of the same items, the others are kept
+local function merge_results(old, new)
+  for _, r in ipairs(new.rows) do r.prm = r.prm or r.cprm or new.prm end -- every row carries its own settings
+  if not old or old.kind ~= new.kind or old.sub ~= new.sub or (old.auto or false) ~= (new.auto or false) then return new end
+  local fresh = {}
+  for _, r in ipairs(new.rows) do if r.item then fresh[r.item] = true end end
+  local rows = {}
+  for _, r in ipairs(old.rows) do
+    if not (r.item and fresh[r.item]) and r.item and reaper.ValidatePtr2(0, r.item, "MediaItem*") then
+      r.prm = r.prm or r.cprm or old.prm
+      rows[#rows + 1] = r
+    end
+  end
+  for _, r in ipairs(new.rows) do rows[#rows + 1] = r end
+  -- timeline order
+  local pos = {}
+  for _, r in ipairs(rows) do
+    pos[r] = (r.item and reaper.ValidatePtr2(0, r.item, "MediaItem*")) and reaper.GetMediaItemInfo_Value(r.item, "D_POSITION") or math.huge
+  end
+  table.sort(rows, function(a, b) return pos[a] < pos[b] end)
+  new.rows = rows
+  new.issues_on = new.issues_on or old.issues_on
+  new.hf_on = new.hf_on or old.hf_on
+  return new
+end
+
+local function set_results(res)
+  S.results = merge_results(S.results, res)
+  save_results(S.results)
+end
+
 local function finish_job(cancelled)
   local J = S.job
   S.job = nil
   local dt = reaper.time_precise() - J.t_start
   S.results_id = S.results_id + 1
+  flag_issues(J.rows, J.oth)
   local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.cats ~= nil, sub = J.sub, rows = J.rows,
-                prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id }
+                prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id,
+                issues_on = J.oth.qc_muffled or J.oth.qc_clipping, hf_on = J.oth.qc_muffled }
   if cancelled then
     if J.applied then
       S.status = "Through-FX correction cancelled: the leveling is applied, the corrections done so far are kept (undo to remove them)."
-      S.results = res
+      set_results(res)
     else
       S.status = string.format("Cancelled after %d / %d items. Nothing was changed.", J.i - 1, #J.items)
-      if J.kind == "analyze" then S.results = res end
+      if J.kind == "analyze" then set_results(res) end
     end
     return
   end
@@ -2397,26 +2927,53 @@ local function finish_job(cancelled)
         qrows[#qrows + 1] = { item = r.item, name = r.name, skip = r.skip, nocat = true }
       elseif not r.skip and r.postL then -- items not leveled keep their markers
         qrows[#qrows + 1] = { item = r.item, name = r.name, len = r.len, peak = r.postP, loud = r.postL, ltype = r.ltype,
-                              cat = r.cat, prm = (r.cat and J.set and J.set.params[r.cat]) or J.prm }
+                              cat = r.cat, prm = (r.cat and J.set and J.set.params[r.cat]) or J.prm,
+                              issues = r.issues, hf = r.hf, hf_med = r.hf_med, clips = r.clips }
       end
     end
     local nm = qc_markers({ rows = qrows, prm = J.prm, proj = J.proj, set_name = J.set_name })
     S.status = S.status .. string.format(" %d QC markers.", nm)
   end
-  S.status = S.status .. dry_txt
-  S.results = res
+  local ni = 0
+  for _, r in ipairs(J.rows) do if r.issues then ni = ni + 1 end end
+  if ni > 0 then S.status = S.status .. string.format(" %d with recording issues (muffled / clipped).", ni) end
+  if J.chain then
+    local nc = 0
+    for _, r in ipairs(J.rows) do if r.chain then nc = nc + 1 end end
+    S.status = S.status .. (J.chain_error and (" Plan through the chain FAILED (" .. J.chain_error .. "): planned on the raw items.")
+      or string.format(" Planned through the chain: %d items.", nc))
+    if J.chain_fail then
+      S.status = S.status .. string.format(" %d planned on the raw item instead: %s.", J.chain_fail, J.chain_why or "?")
+    end
+  end
+  S.status = S.status .. (J.oos_note or "") .. dry_txt
+  if J.tm and (J.tm.render > 0 or J.tm.master > 0) then
+    S.status = S.status .. string.format(" Time: analysis %.1f s%s%s.", J.tm.analysis,
+      J.tm.render > 0 and string.format(", render through the chain %.1f s", J.tm.render) or "",
+      J.tm.master > 0 and string.format(", measures at the master %.1f s", J.tm.master) or "")
+  end
+  set_results(res)
 end
 
 local function step_job()
   local J = S.job
   if not J then return end
   -- through-FX phases (one dry run batch per frame so the UI stays responsive)
-  if J.phase == "dry_analyze" then
+  J.tm = J.tm or { render = 0, analysis = 0, master = 0 }
+  local t0 = reaper.time_precise()
+  if J.phase == "chain_render" then
+    chain_render_step(J)
+    J.tm.render = J.tm.render + reaper.time_precise() - t0
+    if J.di > #J.dry_list then J.phase, J.dry_list, J.di = nil, nil, nil end
+    return
+  elseif J.phase == "dry_analyze" then
     dry_analyze_step(J)
+    J.tm.master = J.tm.master + reaper.time_precise() - t0
     if J.di > #J.dry_list then finish_job(false) end
     return
   elseif J.phase == "dry_correct" then
     dry_correct_step(J)
+    J.tm.master = J.tm.master + reaper.time_precise() - t0
     if J.pass > DRY_PASSES then finish_job(false) end
     return
   end
@@ -2430,7 +2987,22 @@ local function step_job()
     local prm = cat and J.set.params[cat.name] or J.prm
     local want_tp = (J.kind == "analyze") or prm.peak_type == "true"
     if reaper.ValidatePtr2(0, item, "MediaItem*") then
-      local A = analyze_item(item, prm.window, want_tp, J.oth.mono_dual)
+      local A, raw
+      local cfile = J.chain and J.chain[item]
+      if cfile then
+        -- planned on the render through the chain; the recording QC (muffled / clipped) stays on the raw file
+        local why
+        A, why = analyze_rendered(item, cfile, prm.window, want_tp, J.oth.mono_dual, false)
+        if not A then J.chain_fail, J.chain_why = (J.chain_fail or 0) + 1, why end
+        if A and (J.oth.qc_muffled or J.oth.qc_clipping) then
+          raw = analyze_item(item, prm.window, false, J.oth.mono_dual, J.oth.qc_muffled, true)
+          if raw then set_activity(raw, J.oth.gate_db) end
+        end
+      elseif J.chain and not J.chain_error then
+        J.chain_fail, J.chain_why = (J.chain_fail or 0) + 1, "REAPER wrote no render file"
+      end
+      if not A then A = analyze_item(item, prm.window, want_tp, J.oth.mono_dual, J.oth.qc_muffled) end
+      local q = raw or A
       if A then
         if J.kind == "level" or J.kind == "auto" then
           local plan = plan_item(A, J.sub, J.mode, prm, J.oth)
@@ -2448,6 +3020,7 @@ local function step_job()
               clamped = plan.clamped, is_long = plan.is_long, padded = plan.padded,
               len = A.len, target = plan.target, limit = plan.limit, mtype = plan.mtype, smooth_n = plan.smooth_n,
               cat = cat and cat.name, tie = cat and cat.tie, peak_spec = prm.peak, peak_type = prm.peak_type, cprm = prm,
+              hf = hf_level(q), clips = q.clips, chain = A.chain,
             }
             J.rows[#J.rows + 1] = plan.row
           end
@@ -2461,11 +3034,13 @@ local function step_job()
             peak = M[prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
             leveled = is_leveled(item),
             cat = cat and cat.name, tie = cat and cat.tie, prm = cat and prm or nil, cprm = prm,
+            hf = hf_level(A), clips = A.clips,
           }
         end
       end
     end
   end
+  J.tm.analysis = J.tm.analysis + reaper.time_precise() - t0
   if J.i > #J.items then
     if J.oth.dry_run then
       -- second phase: measure through the whole chain (master included) with REAPER's dry run
@@ -2514,7 +3089,7 @@ local function type_combo(id, list, cur, tip_key)
     ImGui.EndCombo(ctx)
   end
   long_tip(tip_key)
-  if nv ~= cur then mark_dirty(); specs_dirty = false; save_specs(S.specs) end
+  if nv ~= cur then mark_dirty() end -- saved at the end of the frame, once the caller has stored nv
   return nv
 end
 
@@ -2848,7 +3423,7 @@ end
 local function check(lbl, v, tip_key)
   local ch, nv = ImGui.Checkbox(ctx, lbl, v)
   long_tip(tip_key)
-  if ch then mark_dirty(); flush_specs(); return nv end
+  if ch then mark_dirty(); return nv end -- saved at the end of the frame, once the caller has stored nv
   return v
 end
 
@@ -2960,9 +3535,20 @@ local function draw_params_panel()
       grid_row("Loudness keeps peak", "rms_keeps_peak"); o.rms_keeps_peak = check("##keeps", o.rms_keeps_peak, "rms_keeps_peak")
       grid_row("Mono as dual mono", "mono_dual"); o.mono_dual = check("##dual", o.mono_dual, "mono_dual")
       grid_row("QC markers", "qc_markers"); o.qc_markers = check("##qcmk", o.qc_markers, "qc_markers")
+      grid_row("Detect muffled", "qc_muffled"); o.qc_muffled = check("##qcmuf", o.qc_muffled, "qc_muffled")
+      if o.qc_muffled then
+        grid_row("  Below category", "muffle_db"); o.muffle_db = clamp(slider("##mufdb", o.muffle_db, 2, 20, "%.0f dB", "muffle_db"), 0.5, 40)
+        grid_row("  Or under", "muffle_abs"); o.muffle_abs = clamp(slider("##mufabs", o.muffle_abs, -70, -20, "%.0f dB", "muffle_abs"), -100, 0)
+      end
+      grid_row("Detect clipping", "qc_clipping"); o.qc_clipping = check("##qcclip", o.qc_clipping, "qc_clipping")
+      if o.qc_clipping then
+        grid_row("  Min flat tops", "clip_events"); o.clip_events = clamp(slider("##clipn", o.clip_events, 1, 20, "%d", "clip_events", nil, true), 1, 1000)
+      end
+      grid_row("Plan through the chain", "plan_chain"); o.plan_chain = check("##planchain", o.plan_chain, "plan_chain")
       grid_row("Measure via master", "dry_run"); o.dry_run = check("##dryrun", o.dry_run, "dry_run")
       if o.dry_run then
         grid_row("Max chain correction", "dry_max_corr"); o.dry_max_corr = clamp(slider("##drymax", o.dry_max_corr, 0, 24, "%.1f dB", "dry_max_corr"), 0, 48)
+        grid_row("Chain limiting", "chain_drive"); o.chain_drive = clamp(slider("##drive", o.chain_drive, 0, 6, "%.1f dB", "chain_drive"), 0, 24)
       end
       ImGui.EndTable(ctx)
     end
@@ -3068,6 +3654,13 @@ local function draw_actions()
   local rv, v = ImGui.Checkbox(ctx, "Re-level Items", S.relevel)
   long_tip("relevel")
   if rv then S.relevel = v; save_ui_state() end
+  ImGui.BeginDisabled(ctx, not S.relevel)
+  ImGui.Indent(ctx)
+  local rv2, v2 = ImGui.Checkbox(ctx, "Out of spec only", S.relevel_oos)
+  long_tip("relevel_oos")
+  if rv2 then S.relevel_oos = v2; save_ui_state() end
+  ImGui.Unindent(ctx)
+  ImGui.EndDisabled(ctx)
 
   local p = cur_params()
   local busy = S.job ~= nil
@@ -3199,7 +3792,10 @@ local function draw_results()
     local J = S.job
     local frac = (J.i - 1) / math.max(1, #J.items)
     local txt = string.format("%s  %d / %d", J.kind ~= "analyze" and "Leveling" or "Analyzing", J.i - 1, #J.items)
-    if J.phase then
+    if J.phase == "chain_render" then
+      frac = (J.di - 1) / math.max(1, #J.dry_list)
+      txt = string.format("Rendering through the chain  %d / %d", J.di - 1, #J.dry_list)
+    elseif J.phase then
       frac = (J.di - 1) / math.max(1, #J.dry_list)
       txt = string.format("Measuring through the chain + master (dry run)%s  %d / %d",
         J.phase == "dry_correct" and string.format(", pass %d", math.min(J.pass, DRY_PASSES)) or "", J.di - 1, #J.dry_list)
@@ -3217,7 +3813,7 @@ local function draw_results()
   local rv
   rv, S.only_oos = ImGui.Checkbox(ctx, string.format("Out-of-spec only (%d)", R.n_oos or 0), S.only_oos or false)
   if ImGui.IsItemHovered(ctx) then
-    ImGui.SetTooltip(ctx, "Shows only the items out of spec (LOUD / QUIET / PEAK OVER) and the items whose name matches no category.\nClick a row to jump to its item.")
+    ImGui.SetTooltip(ctx, "Shows only the items out of spec (LOUD / QUIET / PEAK OVER), the items with a recording issue (MUFFLED / CLIPPED) and the items whose name matches no category.\nClick a row to jump to its item.")
   end
   ImGui.SameLine(ctx)
   if ImGui.Button(ctx, "Clear QC markers") then
@@ -3235,7 +3831,7 @@ local function draw_results()
     ImGui.SetTooltip(ctx, "Writes the rows shown in the table to a CSV next to the project file\n(<project>_<Analyze|Level>_<date>_<time>.csv), with each item's track and position.\nWith 'Out-of-spec only' ticked, only those rows are exported.")
   end
   ImGui.SameLine(ctx)
-  if ImGui.Button(ctx, "Clear results") then S.results = nil; return end
+  if ImGui.Button(ctx, "Clear results") then S.results = nil; save_results(nil); return end
   ImGui.SameLine(ctx)
   local spec_txt = string.format("%s: %s %.1f / %s %.1f [%+.1f %+.1f]", R.proj, pinfo.short, prm.peak,
     type_info(LOUD_TYPES, prm.loud_type).short, prm.loud, prm.lo, prm.hi)
@@ -3297,6 +3893,25 @@ local function draw_results()
     else
       R.cols = { "Take", pinfo.short, "Loud", "Metric", "Peak vs limit", "Loud vs target", "Status" }
     end
+    local full_hf = R.kind ~= "level" and R.sub == "full" and R.hf_on
+    if full_hf then table.insert(R.cols, 8, "HF") end -- after LUFS-I
+    if R.issues_on then R.cols[#R.cols + 1] = "Issues" end
+    local function issues_tip(r)
+      local t = {}
+      if r.issues:find("MUFFLED") then
+        t[#t + 1] = string.format("MUFFLED: energy above 5 kHz is %s%s.\n"
+          .. "Thresholds: %.0f dB below the category median, or under %.0f dB.\n"
+          .. "Dull / band-limited / over-cleaned file: check it by ear.",
+          r.hf <= -100 and "absent (band-limited source)" or string.format("%.1f dB of the total", r.hf),
+          r.hf_med and string.format(" (median of the category in this run: %.1f dB)", r.hf_med) or "",
+          S.specs.other.muffle_db, S.specs.other.muffle_abs)
+      end
+      if r.issues:find("CLIPPED") then
+        t[#t + 1] = string.format("CLIPPED: %d flat tops (runs of identical samples at the file's peak).\n"
+          .. "Clipped at recording (maybe normalized afterwards). De-clip it (RX De-clip) or ask for a retake.", r.clips or 0)
+      end
+      return table.concat(t, "\n\n")
+    end
     R.cells = {}
     for _, r in ipairs(R.rows) do
       local c = { { r.name ~= "" and r.name or "(unnamed)" } }
@@ -3335,7 +3950,9 @@ local function draw_results()
             stip = string.format("Loudness %.1f is outside the accepted range %.1f to %.1f (target %.1f %+.1f / %+.1f).",
               r.postL, q.target + qp.lo, q.target + qp.hi, q.target, qp.lo, qp.hi)
           end
+          if stip and r.cat then stip = stip .. "\n\nCategory (from the file name): " .. r.cat .. ", with its own target and range." end
           if not r.dry then stip = (stip and stip .. "\n\n" or "") .. "Estimated by the tool (item level). Run Analyze to check." end
+          if r.trace then stip = (stip and stip .. "\n\n" or "") .. "Correction through the chain:\n" .. table.concat(r.trace, "\n") end
           c.oos = st == "LOUD" or st == "QUIET" or st == "PEAK OVER"
           add(st, scol, stip)
         end
@@ -3356,12 +3973,18 @@ local function draw_results()
           stip = string.format("Loudness %.1f is outside the accepted range %.1f to %.1f (target %.1f %+.1f / %+.1f).",
             r.loud, r.target + prm.lo, r.target + prm.hi, r.target, prm.lo, prm.hi)
         end
+        if stip and r.cat then stip = stip .. "\n\nCategory (from the file name): " .. r.cat .. ", with its own target and range." end
         if r.padded then stip = (stip and stip .. "\n\n" or "") .. padded_tip(r) end
         if R.sub == "full" then
           local M = r.M
           add(fmt_db(M.pk), prm.peak_type == "sample" and M.pk > prm.peak + 0.05 and RED or nil)
           add(fmt_db(M.tp), prm.peak_type == "true" and M.tp > prm.peak + 0.05 and RED or nil)
           add(fmt_db(M.rms)); add(fmt_db(M.lufs_m)); add(fmt_db(M.lufs_s)); add(fmt_db(M.lufs_i))
+          if full_hf then
+            add(r.hf and (r.hf <= -100 and "none" or string.format("%.1f", r.hf)) or "-",
+              r.issues and r.issues:find("MUFFLED") and ISSUE_COLOR or nil,
+              "Energy above 5 kHz vs total energy (dB), active parts only. Low = dull / muffled.")
+          end
           add(string.format("%.2fs", r.len))
           add(fmt_delta(dl))
           add(st .. (r.padded and " (too short)" or "") .. (r.leveled and "  *" or ""), scol, stip)
@@ -3371,6 +3994,10 @@ local function draw_results()
           add(fmt_delta(r.peak - prm.peak)); add(fmt_delta(dl))
           add(st .. (r.leveled and "  *" or ""), scol, stip)
         end
+      end
+      if R.issues_on and not r.skip then
+        add(r.issues and issues_detail(r) or "", r.issues and ISSUE_COLOR or nil, r.issues and issues_tip(r) or nil)
+        if r.issues then c.oos = true end
       end
       R.cells[#R.cells + 1] = c
     end
@@ -3460,6 +4087,11 @@ end
 
 local function loop()
   step_job()
+  -- results of the project in front (also after switching project tabs)
+  if not S.job then
+    local proj = reaper.EnumProjects(-1)
+    if proj ~= S.res_proj then S.res_proj = proj; S.results = load_results() end
+  end
 
   if S.dock_req ~= nil then
     ImGui.SetNextWindowDockID(ctx, S.dock_req and -1 or 0)
