@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.4.0
+-- @version 1.5.0
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.4.0"
+local VERSION      = "1.5.0"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -94,6 +94,8 @@ local TIPS = {
   max_slope = "Fastest the envelope may move, in dB per 10 ms (all layers).\n\nA ramp is lengthened when its change would be faster than this: a deep dip gets a long ramp, a small one stays short.\n- 1: very gentle.\n- 2: hand-leveling feel (6 dB in 30 ms).\n- 5+: fast, can be heard as pumping.\nPeak dips may move 4x faster (transients).",
   release_mult = "Release / attack ratio.\n\nThe gain comes back up this many times slower than it goes down, like a compressor's release. 1 = symmetric (old behaviour), 2-3 = natural.",
   hysteresis = "Extra margin (dB) to leave a dip.\n\nA dip starts when the level goes over spec by more than Tolerance and only ends when it falls back under (Tolerance - Hysteresis). Avoids dips flickering on / off with the level.",
+  hold_tails = "Word endings, breaths and air are not lifted (Envelope / Both modes).\n\nWithout it, when a dip ends the gain comes back up during the decay of the word, which brings up its ending, the breath and the room tone after it.\nWith it, the gain may go down anywhere but only comes back up at the start of the next word (just before its attack, which masks the move). No word after = held to the end of the item.\nRide: the decay of each syllable keeps that syllable's gain.",
+  onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 6 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
   peak_max_db = "Maximum depth (dB) of a dip placed on a single peak going over the limit.\n\nWhat's left above is taken off the overall gain instead, so a plosive can't punch a deep hole in the envelope.",
   simplify_db = "Removes the envelope points that aren't needed (dB, 0 = off).\n\nThe envelope is redrawn with as few points as possible while staying within this many dB of the computed one. It is only ever lowered, never raised, so peaks stay under the limit; the overall gain then puts the file back on target.\n- 0.25: close to the computed curve.\n- 0.5: good balance.\n- 1+: very few points, hand-leveling look.",
   peak_release_ms = "Release (ms) of the dips placed on peaks (peak limit layer and Smooth peaks).\n\nThe attack stays short (Smooth ramp), the gain comes back over this time: no more '5 ms in / 5 ms out' gain clicks.",
@@ -217,6 +219,8 @@ local function default_specs()
       max_slope      = 2.0,
       release_mult   = 2.5,
       hysteresis     = 1.0,
+      hold_tails     = true,
+      onset_db       = -20,
       peak_max_db    = 6.0,
       peak_release_ms = 30,
       simplify_db    = 0.5,
@@ -291,6 +295,8 @@ local OTHER_KEYS = {
   { "max_slope",      "fastest envelope move (dB per 10 ms), deep dips get longer ramps" },
   { "release_mult",   "the gain comes back this many times slower than it goes down" },
   { "hysteresis",     "a dip ends only below (tolerance - hysteresis) (dB)" },
+  { "hold_tails",     "the gain only comes back up at the next word onset (word endings / breaths / air not lifted)" },
+  { "onset_db",       "Hold tails: a word onset must be within this many dB of the file's speech level" },
   { "peak_max_db",    "max depth of a dip on one peak, the rest lowers the overall gain (dB)" },
   { "peak_release_ms", "release of the dips placed on peaks (ms)" },
   { "simplify_db",    "points removed while the envelope stays within this many dB (0 = off)" },
@@ -1256,6 +1262,36 @@ local MIN_GAP_COST    = 0.01  -- ...and extra depth x duration stays under this 
 -- envelope slope limit, dB per second
 local function slope_s(oth) return math.max(0.1, oth.max_slope or 2) * 100 end
 
+-- Word / syllable onsets, for "Hold tails": the leveling gain only comes back up at the start of a new
+-- word, never on the decay of the previous one (word endings, breaths and room tone keep the held gain).
+-- Onset = fast level (10 ms) rising ONSET_RISE_DB above its lowest point since the last onset, and
+-- loud enough to be speech: within onset_db (<0) of the file's speech level (95th percentile).
+-- (constants inside: the main chunk is at Lua's 200 locals limit)
+local function find_onsets(A, onset_db)
+  local ONSET_RISE_DB = 6
+  local H = A.H
+  local F, vals = {}, {}
+  for i = 1, H do
+    local p = A.pw[i] + (A.pw[i - 1] or A.pw[i])
+    local c = A.cnt[i] + (A.cnt[i - 1] or A.cnt[i])
+    F[i] = (p > 0 and c > 0) and 10 * log10(p / c) or -200
+    if F[i] > -150 then vals[#vals + 1] = F[i] end
+  end
+  local on = {}
+  if #vals == 0 then for i = 1, H do on[i] = false end return on end
+  local floor_db = percentile(vals, 95) + math.min(0, onset_db or -20)
+  local trough = math.huge
+  for i = 1, H do
+    on[i] = false
+    if F[i] < trough then trough = F[i] end
+    if F[i] >= floor_db and F[i] >= trough + ONSET_RISE_DB then
+      on[i] = true
+      trough = F[i]
+    end
+  end
+  return on
+end
+
 -- Short dips on peaks. regions = { {s, e, d}, ... } (consecutive hops, d < 0 dB).
 -- Attack: at least att_min, never faster than PEAK_SLOPE_MULT x Max slope.
 -- Release: at least rel_min, never faster than Max slope. Dips less than one Window apart (between the end
@@ -1588,6 +1624,8 @@ local function plan_item(A, kind, mode, prm, oth)
   local rmult = math.max(1, oth.release_mult or 1)    -- release = rmult x slower than the attack
   local rramp = ramp * rmult
   local simp_eps = clamp(oth.simplify_db or 0.5, 0, 3) -- envelope simplification tolerance (dB)
+  -- Hold tails: word onsets, the only places the level layer's gain may come back up
+  local onsets = (oth.hold_tails ~= false and mode ~= MODE_ITEM) and find_onsets(A, oth.onset_db) or nil
 
   local function flat(v)
     local t = {}
@@ -1656,14 +1694,27 @@ local function plan_item(A, kind, mode, prm, oth)
         cur = nil
       end
     end
+    -- Hold tails: each dip lasts until the next word onset, the release (at attack speed, masked by
+    -- the attack) ends on the onset; no onset after it = held to the end of the item
+    local function rlen(r) return r.hold and att_len(r.need) or rel_len(r.need) end
+    if onsets then
+      for _, r in ipairs(regions) do
+        local j = 1
+        while j <= A.H and A.t[j] < r.e - 1e-9 do j = j + 1 end
+        while j <= A.H and not onsets[j] do j = j + 1 end
+        r.hold = true
+        local e = (j <= A.H) and (A.t[j] - att_len(r.need)) or A.len
+        if e > r.e then r.e = e end
+      end
+    end
     -- Cycles: merge dips closer than Cycles x Window (or whose ramps would overlap)
     local merged = {}
     for _, r in ipairs(regions) do
       local last = merged[#merged]
-      if last and (r.s - last.e <= gap or r.s - att_len(r.need) <= last.e + rel_len(last.need)) then
+      if last and (r.s - last.e <= gap or r.s - att_len(r.need) <= last.e + rlen(last)) then
         last.e = math.max(last.e, r.e); last.need = math.min(last.need, r.need)
       else
-        merged[#merged + 1] = { s = r.s, e = r.e, need = r.need }
+        merged[#merged + 1] = { s = r.s, e = r.e, need = r.need, hold = r.hold }
       end
     end
     regions = merged
@@ -1678,7 +1729,7 @@ local function plan_item(A, kind, mode, prm, oth)
       if #regions == 0 or regions[1].s - att_len(regions[1].need) > 0.0005 then add(0, env_base) end
       for _, r in ipairs(regions) do
         local v = env_base + r.need
-        local ra, rr = att_len(r.need), rel_len(r.need)
+        local ra, rr = att_len(r.need), rlen(r)
         if r.s - ra > 0.0005 then add(r.s - ra, env_base, shape, ten); add(r.s, v)
         else add(0, v) end
         if r.e + rr < len - 0.0005 then add(r.e, v, shape, -ten); add(r.e + rr, env_base)
@@ -1734,6 +1785,24 @@ local function plan_item(A, kind, mode, prm, oth)
     for i = 1, H do prev = math.min(want[i], prev + rel); g[i] = prev end   -- release (forward)
     prev = 0
     for i = H, 1, -1 do prev = math.min(g[i], prev + att); g[i] = prev end  -- attack / look-ahead (backward)
+    -- Hold tails: the gain may go down anywhere but only comes back up at a word onset (and during its
+    -- attack): the release no longer lifts word endings / breaths / air. The rise is moved just before
+    -- the onset, at Max slope (masked by the attack).
+    if onsets then
+      local follow = n_hops(A, 0.040) -- 40 ms after an onset: the gain follows the curve freely (attack)
+      local free = 0
+      local out = { g[1] }
+      for i = 2, H do
+        if onsets[i] then free = follow end
+        if free > 0 then out[i] = g[i]; free = free - 1 else out[i] = math.min(g[i], out[i - 1]) end
+      end
+      local up = slope * A.hop
+      for i = H - 1, 1, -1 do
+        local v = math.min(g[i], out[i + 1] - up)
+        if v > out[i] then out[i] = v end
+      end
+      g = out
+    end
     -- number of dips (for the report)
     local runs = 0
     for k = 1, H do if g[k] < -0.01 and (k == 1 or g[k - 1] >= -0.01) then runs = runs + 1 end end
@@ -1769,6 +1838,20 @@ local function plan_item(A, kind, mode, prm, oth)
         d = clamp(d * amt, -mcut, mboost)
       end
       want[i] = d
+    end
+    -- Hold tails: between two onsets, the hops after the syllable's loudest point keep its gain (the decay
+    -- is quieter than the median, it would otherwise get boosted)
+    if onsets then
+      local Fk = win_series(Ps, Pc, A.H, 2, -0.691)
+      local s = 1
+      for i = 2, A.H + 1 do
+        if i > A.H or onsets[i] then
+          local m = s
+          for k = s, i - 1 do if A.act[k] and Fk[k] > Fk[m] then m = k end end
+          for k = m + 1, i - 1 do if A.act[k] then want[k] = want[m] end end
+          s = i
+        end
+      end
     end
     -- silences keep the gain of the word before (the first word's gain before it): no move back to 0 dB
     -- between two words, the change to the next word's gain is made in the silence (see below)
@@ -3529,6 +3612,10 @@ local function draw_params_panel()
       grid_row("Max slope", "max_slope");     o.max_slope = clamp(slider("##max_slope", o.max_slope, 0.5, 10, "%.1f dB/10ms", "max_slope"), 0.1, 50)
       grid_row("Release", "release_mult");    o.release_mult = clamp(slider("##release_mult", o.release_mult, 1, 5, "x %.1f", "release_mult"), 1, 10)
       grid_row("Hysteresis", "hysteresis");   o.hysteresis = clamp(slider("##hysteresis", o.hysteresis, 0, 3, "%.1f dB", "hysteresis"), 0, 6)
+      grid_row("Hold tails", "hold_tails");   o.hold_tails = check("##holdtails", o.hold_tails, "hold_tails")
+      if o.hold_tails then
+        grid_row("  Word onset", "onset_db"); o.onset_db = clamp(slider("##onset_db", o.onset_db, -40, -6, "%.0f dB", "onset_db"), -60, 0)
+      end
       grid_row("Peak dip max", "peak_max_db"); o.peak_max_db = clamp(slider("##peak_max_db", o.peak_max_db, 1, 12, "%.1f dB", "peak_max_db"), 0.5, 24)
       grid_row("Peak release", "peak_release_ms"); o.peak_release_ms = clamp(slider("##peak_release_ms", o.peak_release_ms, 5, 100, "%.0f ms", "peak_release_ms"), 1, 500)
       grid_row("Simplify", "simplify_db");    o.simplify_db = clamp(slider("##simplify_db", o.simplify_db, 0, 2, "%.2f dB", "simplify_db"), 0, 3)
