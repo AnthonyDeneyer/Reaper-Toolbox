@@ -97,6 +97,7 @@ local TIPS = {
   hold_tails = "Word endings, breaths and air are not lifted (Envelope / Both modes).\n\nWithout it, when a dip ends the gain comes back up during the decay of the word, which brings up its ending, the breath and the room tone after it.\nWith it, the gain may go down anywhere but only comes back up at the start of the next word (just before its attack, which masks the move). No word after = held to the end of the item.\nRide: the decay of each syllable keeps that syllable's gain.",
   breaths = "Detects breaths and keeps them down (Envelope / Both modes).\n\nA breath = a part more than 'Breath under' dB below the file's speech level, with no pitch (aperiodic noise, YIN pitch detection) and lasting at least 100 ms.\n- Curve envelope: a breath never gets more gain than the speech on either side of it.\n- Ride: breaths count as silence (never boosted, they keep the gain of the word next to them).\n- Envelope QC: breaths count as quiet parts for LIFTED.\nVoiced sounds (even soft words, moans) have a pitch and are not breaths.",
   breath_db = "Breaths: how far under the file's speech level (dB) a part must be to be a breath candidate.\n12 = default. Higher = only quieter breaths. Loud gasps in efforts are louder than that and stay content.",
+  ride_floor_db = "Ride: what counts as speech, in dB under the file's speech level (95th percentile of the Ride loudness).\n\nBelow that (air, room tone, quiet noises, breaths) is treated as silence: never boosted, it keeps the gain of the word next to it.\n- 20: default.\n- 30: quieter syllables are ridden too.\n- 12: only the body of the performance is ridden.",
   onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 10 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
   qc_env = "Envelope QC: checks what the leveling does INSIDE each file, which the loudness spec can't see.\n\n- LIFTED: the quiet parts (breaths, air, word endings) get more gain than the speech: they come up in the mix.\n- RESHAPED: the envelope moves the speech itself a lot (the performance's dynamics are changed).\nA file can be right on spec and still be flagged: listen to it. Shown in 'Issues' and as QC markers.",
   qc_low_db = "Envelope QC: what counts as a quiet part, in dB under the file's speech level (95th percentile of the 10 ms level).\n20 = breaths, air, decays. Lower = only the quietest parts are checked.",
@@ -228,6 +229,7 @@ local function default_specs()
       hold_tails     = true,
       breaths        = true,
       breath_db      = 12,
+      ride_floor_db  = 20,
       onset_db       = -20,
       peak_max_db    = 6.0,
       peak_release_ms = 30,
@@ -310,6 +312,7 @@ local OTHER_KEYS = {
   { "hold_tails",     "the gain only comes back up at the next word onset (word endings / breaths / air not lifted)" },
   { "breaths",        "breaths (quiet, no pitch, >= 100 ms) never get more gain than the speech around them" },
   { "breath_db",      "Breaths: only parts more than this many dB under the file's speech level can be breaths" },
+  { "ride_floor_db",  "Ride only rides what is within this many dB of the file's speech level (the rest = silence)" },
   { "onset_db",       "Hold tails: a word onset must be within this many dB of the file's speech level" },
   { "peak_max_db",    "max depth of a dip on one peak, the rest lowers the overall gain (dB)" },
   { "peak_release_ms", "release of the dips placed on peaks (ms)" },
@@ -1981,16 +1984,24 @@ local function plan_item(A, kind, mode, prm, oth)
   -- level layer, Ride: relative gain per hop bringing each syllable toward the file's median level
   local function ride_points(env_base, gpow)
     -- breaths count as silence: never boosted, they keep the gain of the word next to them
-    local ract = {}
-    for i = 1, A.H do ract[i] = A.act[i] and not (breaths and breaths[i]) end
+    -- only what is close to the file's speech level is ridden (Ride floor): air, room tone and quiet
+    -- noises (the Gate is far too low to tell them from speech) count as silence too
     local Ps, Pc = prefix(A, "kp", gpow)
     local R = win_series(Ps, Pc, A.H, math.max(2, n_hops(A, math.max(A.win, 0.1))), -0.691)
+    local rv = {}
+    for i = 1, A.H do if A.act[i] then rv[#rv + 1] = R[i] end end
+    local rfloor = (#rv > 0 and percentile(rv, 95) or 0) - math.abs(oth.ride_floor_db or 20)
+    local ract = {}
+    for i = 1, A.H do ract[i] = A.act[i] and R[i] >= rfloor and not (breaths and breaths[i]) end
     local act = {}
     for i = 1, A.H do if ract[i] then act[#act + 1] = R[i] end end
+    if #act == 0 then return {}, 0 end
     local ref = percentile(act, 50)
     local rng, amt = math.max(0, prm.ride_range), clamp(prm.ride_amount, 0, 100) / 100
     local mcut, mboost = math.abs(prm.ride_cut), math.min(math.abs(prm.ride_boost), ENV_MAX_DB)
     mboost = math.min(mboost, ENV_MAX_DB - env_base)
+    -- noises without pitch at any level (exhales, huffs, loud breaths): may be cut, never boosted
+    local noisy = (oth.breaths ~= false) and LEV.breaths(A, 0.01) or nil
     local want = {}
     for i = 1, A.H do
       local d = 0
@@ -1998,6 +2009,7 @@ local function plan_item(A, kind, mode, prm, oth)
         d = ref - R[i]
         if d > rng then d = d - rng elseif d < -rng then d = d + rng else d = 0 end
         d = clamp(d * amt, -mcut, mboost)
+        if noisy and noisy[i] and d > 0 then d = 0 end
       end
       want[i] = d
     end
@@ -2015,14 +2027,41 @@ local function plan_item(A, kind, mode, prm, oth)
         end
       end
     end
-    -- silences keep the gain of the word before (the first word's gain before it): no move back to 0 dB
-    -- between two words, the change to the next word's gain is made in the silence (see below)
-    local first
-    for i = 1, A.H do if ract[i] then first = want[i] break end end
-    if first then
-      local hold = first
-      for i = 1, A.H do
-        if ract[i] then hold = want[i] else want[i] = hold end
+    -- silences / breaths / air (everything that isn't ridden): the LOWEST gain of the words on either side
+    -- (each word = its lowest gain, not the gain of its attack or tail hop). So they never get more gain
+    -- than the speech around them, and there's no move back to 0 dB between two words.
+    local words = {}
+    do
+      local i = 1
+      while i <= A.H do
+        if ract[i] then
+          local s, m = i, want[i]
+          while i <= A.H and ract[i] do if want[i] < m then m = want[i] end; i = i + 1 end
+          words[#words + 1] = { s = s, e = i - 1, m = m }
+        else
+          i = i + 1
+        end
+      end
+    end
+    if #words > 0 then
+      -- ...and never more than the gain of the main speech (median gain of what is within 10 dB of the top)
+      local top = percentile(act, 95)
+      local mg = {}
+      for k = 1, A.H do if ract[k] and R[k] >= top - 10 then mg[#mg + 1] = want[k] end end
+      local main = #mg > 0 and percentile(mg, 50) or 0
+      local w = 1
+      local i = 1
+      while i <= A.H do
+        if ract[i] then
+          i = i + 1
+        else
+          local s = i
+          while i <= A.H and not ract[i] do i = i + 1 end
+          while w <= #words and words[w].e < s do w = w + 1 end -- first word after the gap (or nil)
+          local nxt, prv = words[w], words[w - 1]
+          local v = math.min(prv and prv.m or math.huge, nxt and nxt.m or math.huge, main)
+          for k = s, i - 1 do want[k] = v end
+        end
       end
     end
     -- segments of similar gain
@@ -3848,6 +3887,7 @@ local function draw_params_panel()
       if o.breaths then
         grid_row("  Breath under", "breath_db"); o.breath_db = clamp(slider("##breath_db", o.breath_db, 6, 30, "%.0f dB", "breath_db"), 3, 60)
       end
+      grid_row("Ride floor", "ride_floor_db"); o.ride_floor_db = clamp(slider("##ride_floor", o.ride_floor_db, 6, 40, "%.0f dB", "ride_floor_db"), 3, 60)
       grid_row("Hold tails", "hold_tails");   o.hold_tails = check("##holdtails", o.hold_tails, "hold_tails")
       if o.hold_tails then
         grid_row("  Word onset", "onset_db"); o.onset_db = clamp(slider("##onset_db", o.onset_db, -40, -6, "%.0f dB", "onset_db"), -60, 0)
