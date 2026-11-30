@@ -95,6 +95,8 @@ local TIPS = {
   release_mult = "Release / attack ratio.\n\nThe gain comes back up this many times slower than it goes down, like a compressor's release. 1 = symmetric (old behaviour), 2-3 = natural.",
   hysteresis = "Extra margin (dB) to leave a dip.\n\nA dip starts when the level goes over spec by more than Tolerance and only ends when it falls back under (Tolerance - Hysteresis). Avoids dips flickering on / off with the level.",
   hold_tails = "Word endings, breaths and air are not lifted (Envelope / Both modes).\n\nWithout it, when a dip ends the gain comes back up during the decay of the word, which brings up its ending, the breath and the room tone after it.\nWith it, the gain may go down anywhere but only comes back up at the start of the next word (just before its attack, which masks the move). No word after = held to the end of the item.\nRide: the decay of each syllable keeps that syllable's gain.",
+  breaths = "Detects breaths and keeps them down (Envelope / Both modes).\n\nA breath = a part more than 'Breath under' dB below the file's speech level, with no pitch (aperiodic noise, YIN pitch detection) and lasting at least 100 ms.\n- Curve envelope: a breath never gets more gain than the speech on either side of it.\n- Ride: breaths count as silence (never boosted, they keep the gain of the word next to them).\n- Envelope QC: breaths count as quiet parts for LIFTED.\nVoiced sounds (even soft words, moans) have a pitch and are not breaths.",
+  breath_db = "Breaths: how far under the file's speech level (dB) a part must be to be a breath candidate.\n12 = default. Higher = only quieter breaths. Loud gasps in efforts are louder than that and stay content.",
   onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 10 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
   qc_env = "Envelope QC: checks what the leveling does INSIDE each file, which the loudness spec can't see.\n\n- LIFTED: the quiet parts (breaths, air, word endings) get more gain than the speech: they come up in the mix.\n- RESHAPED: the envelope moves the speech itself a lot (the performance's dynamics are changed).\nA file can be right on spec and still be flagged: listen to it. Shown in 'Issues' and as QC markers.",
   qc_low_db = "Envelope QC: what counts as a quiet part, in dB under the file's speech level (95th percentile of the 10 ms level).\n20 = breaths, air, decays. Lower = only the quietest parts are checked.",
@@ -224,6 +226,8 @@ local function default_specs()
       release_mult   = 2.5,
       hysteresis     = 1.0,
       hold_tails     = true,
+      breaths        = true,
+      breath_db      = 12,
       onset_db       = -20,
       peak_max_db    = 6.0,
       peak_release_ms = 30,
@@ -304,6 +308,8 @@ local OTHER_KEYS = {
   { "release_mult",   "the gain comes back this many times slower than it goes down" },
   { "hysteresis",     "a dip ends only below (tolerance - hysteresis) (dB)" },
   { "hold_tails",     "the gain only comes back up at the next word onset (word endings / breaths / air not lifted)" },
+  { "breaths",        "breaths (quiet, no pitch, >= 100 ms) never get more gain than the speech around them" },
+  { "breath_db",      "Breaths: only parts more than this many dB under the file's speech level can be breaths" },
   { "onset_db",       "Hold tails: a word onset must be within this many dB of the file's speech level" },
   { "peak_max_db",    "max depth of a dip on one peak, the rest lowers the overall gain (dB)" },
   { "peak_release_ms", "release of the dips placed on peaks (ms)" },
@@ -933,6 +939,10 @@ local function analyze_item(item, window_ms, want_tp, mono_dual, want_hf, qc_onl
   local hhf, cur_hf = {}, 0
 
   local hpk, htp, hpow, hk, hcnt = {}, {}, {}, {}, {}
+  -- decimated mono (breaths): ~8 kHz, mean of dsD samples
+  local dsD = math.max(1, math.floor(sr / 8000 + 0.5))
+  local ds = (not qc_only) and {} or nil
+  local dacc, dcnt = 0, 0
   local h, in_hop, cur_pk, cur_tp, cur_pow, cur_k = 1, 0, 0, 0, 0, 0
   local run_max = 0
   local pos = 0
@@ -958,7 +968,7 @@ local function analyze_item(item, window_ms, want_tp, mono_dual, want_hf, qc_onl
     end
     local idx = 1
     for _ = 1, n do
-      local fpk, fpow, fk, fhf = 0, 0, 0, 0
+      local fpk, fpow, fk, fhf, fsum = 0, 0, 0, 0, 0
       rpos = (rpos + 1) % 12
       for c = 1, nch do
         local s = b[idx]; idx = idx + 1
@@ -1006,9 +1016,15 @@ local function analyze_item(item, window_ms, want_tp, mono_dual, want_hf, qc_onl
             end
           end
         end
+        fsum = fsum + s
         if s < 0 then s = -s end
         if s > fpk then fpk = s end
         fpow = fpow + s * s
+      end
+      -- mono signal decimated to ~8 kHz, for the breath detection (pitch / aperiodicity)
+      if ds then
+        dacc = dacc + fsum * inv_nch; dcnt = dcnt + 1; fsum = 0
+        if dcnt == dsD then ds[#ds + 1] = dacc / dsD; dacc, dcnt = 0, 0 end
       end
       if fpk > run_max then run_max = fpk end
       if fpk > cur_pk then cur_pk = fpk end
@@ -1047,6 +1063,7 @@ local function analyze_item(item, window_ms, want_tp, mono_dual, want_hf, qc_onl
     item_db = to_db(ivol), take_db = tdb,
     env = (env_chunk and env_active) and env or nil,
     hf = want_hf and {} or nil, hf_ok = hf_ok, sr = sr,
+    ds = ds, dsr = sr / dsD,
   }
   -- flat runs at the file's own peak (a clipped file normalized afterwards still has them at its new peak)
   local nclip = 0
@@ -1312,20 +1329,85 @@ function LEV.onsets(A, onset_db)
   return on
 end
 
+-- Breaths: quiet (more than below_db under the speech level), aperiodic (no pitch: YIN aperiodicity
+-- > 0.45 on the ~8 kHz mono, pitch range 60-500 Hz) and lasting at least 100 ms (gaps up to 30 ms bridged).
+-- Measured on this project's breath files vs dialogue: breaths 0.48-0.79, voiced speech 0.01-0.50.
+-- Returns br[hop] = true inside a breath, and the list of regions { {s, e} } (seconds from item start).
+function LEV.breaths(A, below_db)
+  local br, regs = {}, {}
+  for i = 1, A.H do br[i] = false end
+  local ds = A.ds
+  if not ds or #ds < 400 then return br, regs end
+  local F, speech = LEV.fast(A)
+  if not speech then return br, regs end
+  local dsr = A.dsr
+  local W  = math.floor(0.028 * dsr)
+  local lo = math.max(2, math.floor(dsr / 500))
+  local hi = math.floor(dsr / 60)
+  local below = -math.abs(below_db or 12)
+  local step = math.max(1, round(0.010 / A.hop))  -- one frame every 10 ms
+  local lenN = math.max(1, round(0.040 / A.hop))  -- level over 40 ms
+  local t1 = A.t[1]
+  local flag, fi = {}, {}
+  for i = 1, A.H - lenN + 1, step do
+    local p, c = 0, 0
+    for k = i, i + lenN - 1 do p = p + A.pw[k]; c = c + A.cnt[k] end
+    local rel = (p > 0 and c > 0) and (10 * log10(p / c) - speech) or -200
+    local b = false
+    if rel < below and rel > -50 then
+      local s = math.floor((A.t[i] - t1) * dsr) + 1
+      if s + W + hi - 1 <= #ds then
+        local run, best = 0, 1
+        for tau = 1, hi do
+          local sum = 0
+          for k = s, s + W - 1 do local v = ds[k] - ds[k + tau]; sum = sum + v * v end
+          run = run + sum
+          if tau >= lo then
+            local cm = run > 0 and (sum * tau / run) or 1
+            if cm < best then best = cm end
+          end
+        end
+        b = best > 0.45
+      end
+    end
+    flag[#flag + 1] = b; fi[#fi + 1] = i
+  end
+  -- regions of flagged frames, gaps up to 3 frames bridged, at least 10 frames (100 ms)
+  local k, n = 1, #flag
+  while k <= n do
+    if flag[k] then
+      local s, e, j = k, k, k + 1
+      while j <= n and j - e <= 4 do -- up to 3 unflagged frames between two flagged ones
+        if flag[j] then e = j end
+        j = j + 1
+      end
+      if e - s + 1 >= 10 then
+        local hs, he = fi[s], math.min(A.H, fi[e] + lenN - 1)
+        for h = hs, he do br[h] = true end
+        regs[#regs + 1] = { s = A.t[hs] - t1, e = A.t[he] + A.hop - t1 }
+      end
+      k = e + 1
+    else
+      k = k + 1
+    end
+  end
+  return br, regs
+end
+
 -- Envelope QC: what the gain does INSIDE the file (the loudness spec can't see it).
 -- g = per-hop gain (dB, any offset: only differences count), measured on the original signal A.
 --  lift  = how much more gain the quiet parts (> low_db under the speech level: breaths, air, word
 --          endings) get than the speech itself (median gain of the hops within 10 dB of the speech level).
 --          90th percentile over the quiet hops, so a few hops don't count. > 0 = quiet parts brought up.
 --  range = spread of the gain over the speech (10th to 90th percentile): how much the envelope reshapes it.
-function LEV.env_qc(A, g, low_db)
+function LEV.env_qc(A, g, low_db, br)
   local F, speech = LEV.fast(A)
   if not speech then return nil, nil end
   low_db = math.abs(low_db or 20)
   local main, low = {}, {}
   for i = 1, A.H do
     if F[i] >= speech - 10 then main[#main + 1] = g[i]
-    elseif F[i] < speech - low_db and F[i] > -100 then low[#low + 1] = i end
+    elseif (br and br[i]) or (F[i] < speech - low_db and F[i] > -100) then low[#low + 1] = i end
   end
   if #main == 0 then return nil, nil end
   local mm = percentile(main, 50)
@@ -1673,6 +1755,10 @@ local function plan_item(A, kind, mode, prm, oth)
   local simp_eps = clamp(oth.simplify_db or 0.5, 0, 3) -- envelope simplification tolerance (dB)
   -- Hold tails: word onsets, the only places the level layer's gain may come back up
   local onsets = (oth.hold_tails ~= false and mode ~= MODE_ITEM) and LEV.onsets(A, oth.onset_db) or nil
+  -- Breaths: never get more gain than the speech around them (curve, Ride), never an onset
+  local breaths, breath_regs = nil, {}
+  if oth.breaths ~= false and mode ~= MODE_ITEM then breaths, breath_regs = LEV.breaths(A, oth.breath_db) end
+  if breaths and onsets then for i = 1, A.H do if breaths[i] then onsets[i] = false end end end
 
   local function flat(v)
     local t = {}
@@ -1850,6 +1936,32 @@ local function plan_item(A, kind, mode, prm, oth)
       end
       g = out
     end
+    -- Breaths: no more gain than the speech on either side (the lower of the two), the drop made
+    -- before the breath at the attack slope, the rise back at Max slope just before the next word
+    if #breath_regs > 0 then
+      local ceil = {}
+      for i = 1, H do ceil[i] = g[i] end
+      local i = 1
+      while i <= H do
+        if breaths[i] then
+          local s0 = i
+          while i <= H and breaths[i] do i = i + 1 end
+          local e0 = i - 1
+          local v = math.min(g[s0 - 1] or 0, g[e0 + 1] or g[s0 - 1] or 0)
+          for k = s0, e0 do if g[k] < v then v = g[k] end end
+          for k = s0, e0 do g[k] = v end
+        else
+          i = i + 1
+        end
+      end
+      prev = 0
+      for k = H, 1, -1 do prev = math.min(g[k], prev + att); g[k] = prev end
+      local up = slope * A.hop
+      for k = H - 1, 1, -1 do
+        local v = math.min(ceil[k], g[k + 1] - up)
+        if v > g[k] and not breaths[k] then g[k] = v end
+      end
+    end
     -- number of dips (for the report)
     local runs = 0
     for k = 1, H do if g[k] < -0.01 and (k == 1 or g[k - 1] >= -0.01) then runs = runs + 1 end end
@@ -1868,10 +1980,13 @@ local function plan_item(A, kind, mode, prm, oth)
 
   -- level layer, Ride: relative gain per hop bringing each syllable toward the file's median level
   local function ride_points(env_base, gpow)
+    -- breaths count as silence: never boosted, they keep the gain of the word next to them
+    local ract = {}
+    for i = 1, A.H do ract[i] = A.act[i] and not (breaths and breaths[i]) end
     local Ps, Pc = prefix(A, "kp", gpow)
     local R = win_series(Ps, Pc, A.H, math.max(2, n_hops(A, math.max(A.win, 0.1))), -0.691)
     local act = {}
-    for i = 1, A.H do if A.act[i] then act[#act + 1] = R[i] end end
+    for i = 1, A.H do if ract[i] then act[#act + 1] = R[i] end end
     local ref = percentile(act, 50)
     local rng, amt = math.max(0, prm.ride_range), clamp(prm.ride_amount, 0, 100) / 100
     local mcut, mboost = math.abs(prm.ride_cut), math.min(math.abs(prm.ride_boost), ENV_MAX_DB)
@@ -1879,7 +1994,7 @@ local function plan_item(A, kind, mode, prm, oth)
     local want = {}
     for i = 1, A.H do
       local d = 0
-      if A.act[i] then
+      if ract[i] then
         d = ref - R[i]
         if d > rng then d = d - rng elseif d < -rng then d = d + rng else d = 0 end
         d = clamp(d * amt, -mcut, mboost)
@@ -1894,8 +2009,8 @@ local function plan_item(A, kind, mode, prm, oth)
       for i = 2, A.H + 1 do
         if i > A.H or onsets[i] then
           local m = s
-          for k = s, i - 1 do if A.act[k] and Fk[k] > Fk[m] then m = k end end
-          for k = m + 1, i - 1 do if A.act[k] then want[k] = want[m] end end
+          for k = s, i - 1 do if ract[k] and Fk[k] > Fk[m] then m = k end end
+          for k = m + 1, i - 1 do if ract[k] then want[k] = want[m] end end
           s = i
         end
       end
@@ -1903,11 +2018,11 @@ local function plan_item(A, kind, mode, prm, oth)
     -- silences keep the gain of the word before (the first word's gain before it): no move back to 0 dB
     -- between two words, the change to the next word's gain is made in the silence (see below)
     local first
-    for i = 1, A.H do if A.act[i] then first = want[i] break end end
+    for i = 1, A.H do if ract[i] then first = want[i] break end end
     if first then
       local hold = first
       for i = 1, A.H do
-        if A.act[i] then hold = want[i] else want[i] = hold end
+        if ract[i] then hold = want[i] else want[i] = hold end
       end
     end
     -- segments of similar gain
@@ -1971,7 +2086,7 @@ local function plan_item(A, kind, mode, prm, oth)
         -- silence just before the new segment: the whole change happens in it, whatever its direction
         local sil = 0
         local j = c.s - 1
-        while j >= a.s and not A.act[j] do sil = sil + A.hop; j = j - 1 end
+        while j >= a.s and not ract[j] do sil = sil + A.hop; j = j - 1 end
         local last_t = pts[#pts].t
         if down or sil > 0 then -- be at the new gain when the new part starts
           r = math.min(r, math.max(sil, (tb - A.t[a.s]) * 0.5), tb - last_t - 0.001)
@@ -2090,8 +2205,9 @@ local function plan_item(A, kind, mode, prm, oth)
   -- envelope QC, on the original signal with the final gains
   if mode ~= MODE_ITEM then
     local gq = hop_gains(A0, plan.item_db, plan.points)
-    plan.qlift, plan.qrange = LEV.env_qc(A0, gq, oth.qc_low_db)
+    plan.qlift, plan.qrange = LEV.env_qc(A0, gq, oth.qc_low_db, breaths)
   end
+  plan.breath_regs = breath_regs
   plan.target, plan.limit, plan.mtype = target, limit, mtype
   plan.preP, plan.preL = pre[ptype], pre[ltype]
   plan.postP, plan.postL = plan.post[ptype], plan.post[ltype]
@@ -3224,7 +3340,10 @@ local function step_job()
           local M = measure(A, g, g)
           local lt = effective_loud(prm, A.len)
           local qlift, qrange
-          if A.env then qlift, qrange = LEV.env_qc(A, g, J.oth.qc_low_db) end
+          if A.env then
+            local br = J.oth.breaths ~= false and LEV.breaths(A, J.oth.breath_db) or nil
+            qlift, qrange = LEV.env_qc(A, g, J.oth.qc_low_db, br)
+          end
           J.rows[#J.rows + 1] = {
             item = item, name = A.name, len = A.len, M = M,
             peak = M[prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
@@ -3725,6 +3844,10 @@ local function draw_params_panel()
       grid_row("Max slope", "max_slope");     o.max_slope = clamp(slider("##max_slope", o.max_slope, 0.5, 10, "%.1f dB/10ms", "max_slope"), 0.1, 50)
       grid_row("Release", "release_mult");    o.release_mult = clamp(slider("##release_mult", o.release_mult, 1, 5, "x %.1f", "release_mult"), 1, 10)
       grid_row("Hysteresis", "hysteresis");   o.hysteresis = clamp(slider("##hysteresis", o.hysteresis, 0, 3, "%.1f dB", "hysteresis"), 0, 6)
+      grid_row("Breaths", "breaths");         o.breaths = check("##breaths", o.breaths, "breaths")
+      if o.breaths then
+        grid_row("  Breath under", "breath_db"); o.breath_db = clamp(slider("##breath_db", o.breath_db, 6, 30, "%.0f dB", "breath_db"), 3, 60)
+      end
       grid_row("Hold tails", "hold_tails");   o.hold_tails = check("##holdtails", o.hold_tails, "hold_tails")
       if o.hold_tails then
         grid_row("  Word onset", "onset_db"); o.onset_db = clamp(slider("##onset_db", o.onset_db, -40, -6, "%.0f dB", "onset_db"), -60, 0)
