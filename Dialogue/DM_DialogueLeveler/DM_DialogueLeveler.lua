@@ -3197,12 +3197,48 @@ function RES.merge(old, new)
   return new
 end
 
+-- An Analyze run on items of the Level report updates their rows there (re-check after a manual fix):
+-- final peak / loudness = the new measurement, gain = the item's volume now, QC issues refreshed.
+-- Returns true when every measured item of the run was found in the Level report.
+function RES.patch_level(res)
+  local lv = S.res_store and S.res_store.level
+  if not lv then return false end
+  local by = {}
+  for _, r in ipairs(lv.rows) do if r.item then by[r.item] = r end end
+  local all, any = true, false
+  for _, n in ipairs(res.rows) do
+    local r = n.item and by[n.item]
+    if not r then
+      if not n.skip then all = false end
+    elseif not n.skip and n.peak then
+      any = true
+      r.postP = n.peak
+      if n.loud and (not r.ltype or n.ltype == r.ltype) then r.postL = n.loud end
+      if reaper.ValidatePtr2(0, n.item, "MediaItem*") then r.gain = to_db(reaper.GetMediaItemInfo_Value(n.item, "D_VOL")) end
+      r.issues, r.qlift, r.qrange, r.hf, r.hf_med, r.clips = n.issues, n.qlift, n.qrange, n.hf, n.hf_med, n.clips
+      r.dry, r.clamped, r.skip = res.dry, false, nil
+      r.trace = r.trace or {}
+      r.trace[#r.trace + 1] = string.format("Re-measured by Analyze on %s (manual changes included): peak %.1f / loud %.1f, item volume %+.1f dB.",
+        os.date("%Y-%m-%d %H:%M"), n.peak, n.loud or -200, r.gain or 0)
+    end
+  end
+  if any then
+    lv.issues_on = lv.issues_on or res.issues_on
+    lv.cells = nil -- the table is rebuilt with the new values
+    save_results("level", lv)
+  end
+  return all and any
+end
+
 local function set_results(res)
   local fam = RES.family(res)
   S.res_store = S.res_store or {}
   S.res_store[fam] = RES.merge(S.res_store[fam], res)
   save_results(fam, S.res_store[fam])
-  RES.show(fam)
+  -- re-check of leveled items while the Level report is shown: update it and keep it on screen
+  local keep = fam ~= "level" and S.res_view == "level" and RES.patch_level(res)
+  RES.show(keep and "level" or fam)
+  reaper.MarkProjectDirty(0) -- the reports are saved with the project
 end
 
 local function finish_job(cancelled)
