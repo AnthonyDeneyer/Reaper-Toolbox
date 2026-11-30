@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.5.0
+-- @version 1.6.0
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.5.0"
+local VERSION      = "1.6.0"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -2261,21 +2261,23 @@ end
 
 -- latest verdict of each item in the results table: true = out of spec, false = in spec
 -- (status LOUD / QUIET / PEAK OVER, same as the Status column), absent = no data
+-- (latest run of each item across the Level / Analyze / Analyze Full reports)
 local function result_verdicts()
-  local map, R = {}, S.results
-  if not R then return map end
-  for _, r in ipairs(R.rows) do
-    if r.item and not r.skip then
-      local st
-      if R.kind == "level" then
-        if r.postL then
-          local qp = r.cprm or r.prm or R.prm
-          st = row_status({ peak = r.postP, loud = r.postL, len = r.len, prm = qp }, qp)
+  local map, seq = {}, {}
+  for _, R in pairs(S.res_store or {}) do
+    for _, r in ipairs(R.rows) do
+      if r.item and not r.skip and (r.seq or 0) >= (seq[r.item] or -1) then
+        local st
+        if R.kind == "level" then
+          if r.postL then
+            local qp = r.cprm or r.prm or R.prm
+            st = row_status({ peak = r.postP, loud = r.postL, len = r.len, prm = qp }, qp)
+          end
+        else
+          st = row_status(r, r.prm or R.prm)
         end
-      else
-        st = row_status(r, r.prm or R.prm)
+        if st then map[r.item] = (st == "LOUD" or st == "QUIET" or st == "PEAK OVER"); seq[r.item] = r.seq or 0 end
       end
-      if st then map[r.item] = (st == "LOUD" or st == "QUIET" or st == "PEAK OVER") end
     end
   end
   return map
@@ -2810,11 +2812,19 @@ local function qc_markers(res)
 end
 
 ---------------------------------------------------------------------------------------------------
--- Results kept per project (project ext state, saved with the project). The table always shows the
--- latest result of each item: a new run of the same kind replaces / adds only its own rows.
+-- Results kept per project (project ext state, saved with the project). One report per family:
+-- "level" (every Level / Auto Level run), "analyze" (Analyze Max / Auto Analyze), "full" (Analyze Full).
+-- A new run only replaces / adds the rows of its own items: the rest of the report is kept.
 ---------------------------------------------------------------------------------------------------
-local RES_KEY  = "results"
+local RES_KEY  = "results"            -- legacy key (one result set); reports are in results_<family>
+-- RES.fams, RES.label, RES.family(res), RES.load_key(key, byg), RES.show(fam): one local (main chunk has 200 max)
+local RES = { fams = { "level", "analyze", "full" }, label = { level = "Level", analyze = "Analyze", full = "Analyze Full" } }
 local RES_SKIP = { item = true, take = true, env = true, A = true }
+
+function RES.family(res)
+  if res.kind == "level" then return "level" end
+  return res.sub == "full" and "full" or "analyze"
+end
 
 local function item_guid(it)
   if not (it and reaper.ValidatePtr2(0, it, "MediaItem*")) then return nil end
@@ -2858,8 +2868,9 @@ local function ser(v, out, prms)
   end
 end
 
-local function save_results(res)
-  if not res then reaper.SetProjExtState(0, EXT, RES_KEY, ""); return end
+local function save_results(fam, res)
+  local key = RES_KEY .. "_" .. fam
+  if not res then reaper.SetProjExtState(0, EXT, key, ""); return end
   local rows = {}
   for _, r in ipairs(res.rows) do
     local g = item_guid(r.item)
@@ -2868,26 +2879,20 @@ local function save_results(res)
   local prms = { list = {}, idx = {} }
   local body, head, pl = {}, {}, {}
   ser(rows, body, prms)
-  ser({ kind = res.kind, auto = res.auto, sub = res.sub, prm = res.prm, proj = res.proj, set_name = res.set_name,
-        issues_on = res.issues_on, hf_on = res.hf_on, dry = res.dry }, head)
+  ser({ kind = res.kind, auto = res.auto, manual = res.manual, sub = res.sub, prm = res.prm, proj = res.proj,
+        set_name = res.set_name, issues_on = res.issues_on, hf_on = res.hf_on, dry = res.dry }, head)
   ser(prms.list, pl)
-  reaper.SetProjExtState(0, EXT, RES_KEY, "return {head=" .. table.concat(head) .. ",prms=" .. table.concat(pl)
+  reaper.SetProjExtState(0, EXT, key, "return {head=" .. table.concat(head) .. ",prms=" .. table.concat(pl)
     .. ",rows=" .. table.concat(body) .. "}")
 end
 
-local function load_results()
-  local ok, s = reaper.GetProjExtState(0, EXT, RES_KEY)
+function RES.load_key(key, byg)
+  local ok, s = reaper.GetProjExtState(0, EXT, key)
   if ok == 0 or not s or s == "" then return nil end
   local f = load(s, "results", "t", {})
   if not f then return nil end
   local okc, d = pcall(f)
   if not okc or type(d) ~= "table" or type(d.rows) ~= "table" or type(d.head) ~= "table" then return nil end
-  local byg = {}
-  for i = 0, reaper.CountMediaItems(0) - 1 do
-    local it = reaper.GetMediaItem(0, i)
-    local g = item_guid(it)
-    if g then byg[g] = it end
-  end
   local function fixp(t)
     if type(t) == "table" and t.__prm then return d.prms and d.prms[t.__prm] end
     return t
@@ -2897,21 +2902,59 @@ local function load_results()
     r.item = r.guid and byg[r.guid]
     if r.item then -- items deleted since are dropped
       r.prm, r.cprm = fixp(r.prm), fixp(r.cprm)
+      if r.sub == nil then r.sub, r.auto = d.head.sub, d.head.auto or nil end -- saved by an older version
       rows[#rows + 1] = r
     end
   end
   if #rows == 0 then return nil end
   local res = d.head
   res.rows = rows
+  if res.manual == nil then res.manual = not res.auto end
   S.results_id = S.results_id + 1
   res.id = S.results_id
   return res
 end
 
--- same kind of results: the new rows replace the rows of the same items, the others are kept
-local function merge_results(old, new)
-  for _, r in ipairs(new.rows) do r.prm = r.prm or r.cprm or new.prm end -- every row carries its own settings
-  if not old or old.kind ~= new.kind or old.sub ~= new.sub or (old.auto or false) ~= (new.auto or false) then return new end
+-- the reports of the project in front; returns the one to show (the last one shown)
+local function load_results()
+  local byg = {}
+  for i = 0, reaper.CountMediaItems(0) - 1 do
+    local it = reaper.GetMediaItem(0, i)
+    local g = item_guid(it)
+    if g then byg[g] = it end
+  end
+  local store = {}
+  for _, fam in ipairs(RES.fams) do store[fam] = RES.load_key(RES_KEY .. "_" .. fam, byg) end
+  local legacy = RES.load_key(RES_KEY, byg) -- older versions: a single result set
+  if legacy then
+    local fam = RES.family(legacy)
+    if not store[fam] then store[fam] = legacy; save_results(fam, legacy) end
+    reaper.SetProjExtState(0, EXT, RES_KEY, "")
+  end
+  local _, view = reaper.GetProjExtState(0, EXT, RES_KEY .. "_view")
+  if not store[view] then
+    view = nil
+    for _, fam in ipairs(RES.fams) do if store[fam] then view = fam; break end end
+  end
+  S.res_store, S.res_view = store, view
+  return view and store[view] or nil
+end
+
+function RES.show(fam)
+  S.res_view = fam
+  S.results = fam and S.res_store[fam] or nil
+  reaper.SetProjExtState(0, EXT, RES_KEY .. "_view", fam or "")
+end
+
+-- the new rows replace the rows of the same items in the report of their family, the others are kept
+function RES.merge(old, new)
+  S.res_seq = math.max((S.res_seq or 0) + 1, os.time() * 1000) -- order of the runs (latest verdict of an item)
+  for _, r in ipairs(new.rows) do
+    r.prm = r.prm or r.cprm or new.prm -- every row carries its own settings
+    r.sub, r.auto, r.seq = new.sub, new.auto or nil, S.res_seq
+  end
+  new.manual = not new.auto
+  if not old then return new end
   local fresh = {}
   for _, r in ipairs(new.rows) do if r.item then fresh[r.item] = true end end
   local rows = {}
@@ -2929,14 +2972,22 @@ local function merge_results(old, new)
   end
   table.sort(rows, function(a, b) return pos[a] < pos[b] end)
   new.rows = rows
+  -- the report keeps the columns of every kind of run still in it (Category column for the Auto rows)
+  local auto, manual = false, false
+  for _, r in ipairs(rows) do if r.auto then auto = true else manual = true end end
+  new.auto, new.manual = auto, manual
+  new.set_name = new.set_name or old.set_name
   new.issues_on = new.issues_on or old.issues_on
   new.hf_on = new.hf_on or old.hf_on
   return new
 end
 
 local function set_results(res)
-  S.results = merge_results(S.results, res)
-  save_results(S.results)
+  local fam = RES.family(res)
+  S.res_store = S.res_store or {}
+  S.res_store[fam] = RES.merge(S.res_store[fam], res)
+  save_results(fam, S.res_store[fam])
+  RES.show(fam)
 end
 
 local function finish_job(cancelled)
@@ -3892,6 +3943,26 @@ local function draw_results()
     ImGui.TextWrapped(ctx, S.status)
   end
 
+  -- one report per family (Level / Analyze / Analyze Full): pick the one shown
+  local nfam = 0
+  for _, fam in ipairs(RES.fams) do if S.res_store and S.res_store[fam] then nfam = nfam + 1 end end
+  if nfam > 1 then
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.Text(ctx, "Report:")
+    for _, fam in ipairs(RES.fams) do
+      local F = S.res_store[fam]
+      if F then
+        ImGui.SameLine(ctx)
+        if ImGui.RadioButton(ctx, string.format("%s (%d)##rv_%s", RES.label[fam], #F.rows, fam), S.res_view == fam) then
+          RES.show(fam)
+        end
+      end
+    end
+    if ImGui.IsItemHovered(ctx) then
+      ImGui.SetTooltip(ctx, "Each kind of run keeps its own report, saved with the project.\nA new run only updates the rows of the items it processed; the other rows are kept.")
+    end
+  end
+
   local R = S.results
   if not R or #R.rows == 0 then return end
   local prm = R.prm
@@ -3918,14 +3989,27 @@ local function draw_results()
     ImGui.SetTooltip(ctx, "Writes the rows shown in the table to a CSV next to the project file\n(<project>_<Analyze|Level>_<date>_<time>.csv), with each item's track and position.\nWith 'Out-of-spec only' ticked, only those rows are exported.")
   end
   ImGui.SameLine(ctx)
-  if ImGui.Button(ctx, "Clear results") then S.results = nil; save_results(nil); return end
+  if ImGui.Button(ctx, "Clear results") then
+    local fam = S.res_view
+    S.res_store[fam] = nil
+    save_results(fam, nil)
+    local nxt
+    for _, f in ipairs(RES.fams) do if S.res_store[f] then nxt = f; break end end
+    RES.show(nxt)
+    return
+  end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, "Clears this report (" .. RES.label[S.res_view or "level"] .. ") only.") end
   ImGui.SameLine(ctx)
   local spec_txt = string.format("%s: %s %.1f / %s %.1f [%+.1f %+.1f]", R.proj, pinfo.short, prm.peak,
     type_info(LOUD_TYPES, prm.loud_type).short, prm.loud, prm.lo, prm.hi)
   if prm.long_len > 0 then
     spec_txt = spec_txt .. string.format(" | >=%.1fs %s %.1f", prm.long_len, type_info(LOUD_TYPES, prm.long_type).short, prm.long_target)
   end
-  if R.auto then spec_txt = "Auto: category from each file name (preset " .. (R.set_name or "?") .. ")" end
+  if R.auto and R.manual then
+    spec_txt = "Auto + manual runs: each row uses its own settings (latest: " .. spec_txt .. ")"
+  elseif R.auto then
+    spec_txt = "Auto: category from each file name (preset " .. (R.set_name or "?") .. ")"
+  end
   ImGui.TextDisabled(ctx, spec_txt)
 
   -- cell texts are built once per result set (also used to measure the column widths)
@@ -3945,7 +4029,7 @@ local function draw_results()
       local name = "Loudness"
       for _, t in ipairs(LOUD_TYPES) do if t.id == r.mtype then name = t.short end end
       for _, t in ipairs(PEAK_TYPES) do if t.id == r.mtype then name = t.short end end
-      local post = (R.sub == "peak") and r.postP or r.postL
+      local post = ((r.sub or R.sub) == "peak") and r.postP or r.postL
       return string.format("Target not reached: %s %.1f instead of %.1f.\n"
         .. "Raising the gain further would push the peaks over the limit (%.1f %s), so the tool stopped there.\n\n"
         .. "The file is too peaky for this spec with gain only. Options: Envelope/Both mode with Ride to tame the peaks, "
@@ -4017,17 +4101,18 @@ local function draw_results()
           for _ = #c + 1, #R.cols do add("") end
         else
           local ctip = r.clamped and clamped_tip(r) or nil
-          local pover = r.postP > (r.peak_spec or prm.peak) + 0.05
+          local qp = r.cprm or r.prm or prm -- the row's own settings (its run, its category)
+          local pover = r.postP > (r.peak_spec or qp.peak) + 0.05
           add(fmt_db(r.preP)); add(fmt_db(r.preL))
           add(fmt_delta(r.gain), r.clamped and ORANGE or nil, ctip)
           add(tostring(r.dips) .. ((r.smooth_n or 0) > 0 and string.format(" +%d pk", r.smooth_n) or ""), nil,
             (r.smooth_n or 0) > 0 and string.format("%d level move(s) + %d short peak dip(s) (peak limit and peak smoothing).", r.dips, r.smooth_n) or nil)
           add(fmt_db(r.postP), pover and ORANGE or nil,
-            pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.", prm.peak, pinfo.unit) or nil)
+            pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.",
+              r.peak_spec or qp.peak, type_info(PEAK_TYPES, qp.peak_type).unit) or nil)
           add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
           add(metric_txt(r))
           -- status from the final values (through the master when measured there), like Analyze
-          local qp = r.cprm or prm
           local q = { peak = r.postP, loud = r.postL, len = r.len, prm = qp }
           local st, scol = row_status(q, qp)
           local stip
