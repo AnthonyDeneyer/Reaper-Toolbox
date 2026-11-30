@@ -95,7 +95,7 @@ local TIPS = {
   release_mult = "Release / attack ratio.\n\nThe gain comes back up this many times slower than it goes down, like a compressor's release. 1 = symmetric (old behaviour), 2-3 = natural.",
   hysteresis = "Extra margin (dB) to leave a dip.\n\nA dip starts when the level goes over spec by more than Tolerance and only ends when it falls back under (Tolerance - Hysteresis). Avoids dips flickering on / off with the level.",
   hold_tails = "Word endings, breaths and air are not lifted (Envelope / Both modes).\n\nWithout it, when a dip ends the gain comes back up during the decay of the word, which brings up its ending, the breath and the room tone after it.\nWith it, the gain may go down anywhere but only comes back up at the start of the next word (just before its attack, which masks the move). No word after = held to the end of the item.\nRide: the decay of each syllable keeps that syllable's gain.",
-  onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 6 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
+  onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 10 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
   peak_max_db = "Maximum depth (dB) of a dip placed on a single peak going over the limit.\n\nWhat's left above is taken off the overall gain instead, so a plosive can't punch a deep hole in the envelope.",
   simplify_db = "Removes the envelope points that aren't needed (dB, 0 = off).\n\nThe envelope is redrawn with as few points as possible while staying within this many dB of the computed one. It is only ever lowered, never raised, so peaks stay under the limit; the overall gain then puts the file back on target.\n- 0.25: close to the computed curve.\n- 0.5: good balance.\n- 1+: very few points, hand-leveling look.",
   peak_release_ms = "Release (ms) of the dips placed on peaks (peak limit layer and Smooth peaks).\n\nThe attack stays short (Smooth ramp), the gain comes back over this time: no more '5 ms in / 5 ms out' gain clicks.",
@@ -1264,11 +1264,11 @@ local function slope_s(oth) return math.max(0.1, oth.max_slope or 2) * 100 end
 
 -- Word / syllable onsets, for "Hold tails": the leveling gain only comes back up at the start of a new
 -- word, never on the decay of the previous one (word endings, breaths and room tone keep the held gain).
--- Onset = fast level (10 ms) rising ONSET_RISE_DB above its lowest point since the last onset, and
+-- Onset = fast level (10 ms) rising ONSET_RISE_DB (10 dB) above its lowest point since the last onset, and
 -- loud enough to be speech: within onset_db (<0) of the file's speech level (95th percentile).
 -- (constants inside: the main chunk is at Lua's 200 locals limit)
 local function find_onsets(A, onset_db)
-  local ONSET_RISE_DB = 6
+  local ONSET_RISE_DB = 10 -- word-ending bumps rise 6-8 dB, real onsets 10-20+
   local H = A.H
   local F, vals = {}, {}
   for i = 1, H do
