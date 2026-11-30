@@ -96,6 +96,10 @@ local TIPS = {
   hysteresis = "Extra margin (dB) to leave a dip.\n\nA dip starts when the level goes over spec by more than Tolerance and only ends when it falls back under (Tolerance - Hysteresis). Avoids dips flickering on / off with the level.",
   hold_tails = "Word endings, breaths and air are not lifted (Envelope / Both modes).\n\nWithout it, when a dip ends the gain comes back up during the decay of the word, which brings up its ending, the breath and the room tone after it.\nWith it, the gain may go down anywhere but only comes back up at the start of the next word (just before its attack, which masks the move). No word after = held to the end of the item.\nRide: the decay of each syllable keeps that syllable's gain.",
   onset_db = "How loud a new word must be to count as an onset (Hold tails), in dB under the file's speech level (95th percentile of the 10 ms level).\n\nAn onset = the level rises 10 dB from its lowest point and is above this.\n- -20: breaths and air don't count as onsets (default).\n- -30: quiet words count too, but loud breaths may release the gain.\n- -12: only clearly spoken onsets.",
+  qc_env = "Envelope QC: checks what the leveling does INSIDE each file, which the loudness spec can't see.\n\n- LIFTED: the quiet parts (breaths, air, word endings) get more gain than the speech: they come up in the mix.\n- RESHAPED: the envelope moves the speech itself a lot (the performance's dynamics are changed).\nA file can be right on spec and still be flagged: listen to it. Shown in 'Issues' and as QC markers.",
+  qc_low_db = "Envelope QC: what counts as a quiet part, in dB under the file's speech level (95th percentile of the 10 ms level).\n20 = breaths, air, decays. Lower = only the quietest parts are checked.",
+  qc_lift_db = "Envelope QC: LIFTED when the quiet parts get more than this many dB of gain above the speech's (90th percentile of the quiet parts vs median of the speech).",
+  qc_range_db = "Envelope QC: RESHAPED when the gain applied to the speech spreads over more than this many dB (10th to 90th percentile).\nLeveling should mostly move whole words, a big spread means the performance is reshaped.",
   peak_max_db = "Maximum depth (dB) of a dip placed on a single peak going over the limit.\n\nWhat's left above is taken off the overall gain instead, so a plosive can't punch a deep hole in the envelope.",
   simplify_db = "Removes the envelope points that aren't needed (dB, 0 = off).\n\nThe envelope is redrawn with as few points as possible while staying within this many dB of the computed one. It is only ever lowered, never raised, so peaks stay under the limit; the overall gain then puts the file back on target.\n- 0.25: close to the computed curve.\n- 0.5: good balance.\n- 1+: very few points, hand-leveling look.",
   peak_release_ms = "Release (ms) of the dips placed on peaks (peak limit layer and Smooth peaks).\n\nThe attack stays short (Smooth ramp), the gain comes back over this time: no more '5 ms in / 5 ms out' gain clicks.",
@@ -237,6 +241,10 @@ local function default_specs()
       muffle_abs     = -38,
       qc_clipping    = true,
       clip_events    = 3,
+      qc_env         = true,
+      qc_low_db      = 20,
+      qc_lift_db     = 3,
+      qc_range_db    = 8,
     },
   }
 end
@@ -313,6 +321,10 @@ local OTHER_KEYS = {
   { "muffle_abs",     "MUFFLED anyway under this HF level (dB, energy above 5 kHz vs total)" },
   { "qc_clipping",    "flag clipped files (flat runs of samples at the file's peak)" },
   { "clip_events",    "CLIPPED from this many flat runs" },
+  { "qc_env",         "flag envelopes that bring up quiet parts (LIFTED) or reshape the speech (RESHAPED)" },
+  { "qc_low_db",      "quiet parts = more than this many dB under the file's speech level" },
+  { "qc_lift_db",     "LIFTED when the quiet parts get this many dB more gain than the speech" },
+  { "qc_range_db",    "RESHAPED when the gain on the speech spreads over more than this (dB)" },
 }
 
 local TOML_HEADER = [==[
@@ -1262,24 +1274,32 @@ local MIN_GAP_COST    = 0.01  -- ...and extra depth x duration stays under this 
 -- envelope slope limit, dB per second
 local function slope_s(oth) return math.max(0.1, oth.max_slope or 2) * 100 end
 
--- Word / syllable onsets, for "Hold tails": the leveling gain only comes back up at the start of a new
--- word, never on the decay of the previous one (word endings, breaths and room tone keep the held gain).
--- Onset = fast level (10 ms) rising ONSET_RISE_DB (10 dB) above its lowest point since the last onset, and
--- loud enough to be speech: within onset_db (<0) of the file's speech level (95th percentile).
--- (constants inside: the main chunk is at Lua's 200 locals limit)
-local function find_onsets(A, onset_db)
-  local ONSET_RISE_DB = 10 -- word-ending bumps rise 6-8 dB, real onsets 10-20+
-  local H = A.H
+-- Level-shape helpers (onsets, envelope QC, breaths). One table: the main chunk is at Lua's 200 locals limit.
+local LEV = {}
+
+-- fast level per hop (10 ms, dB) and the file's speech level (95th percentile of it), nil when silent
+function LEV.fast(A)
   local F, vals = {}, {}
-  for i = 1, H do
+  for i = 1, A.H do
     local p = A.pw[i] + (A.pw[i - 1] or A.pw[i])
     local c = A.cnt[i] + (A.cnt[i - 1] or A.cnt[i])
     F[i] = (p > 0 and c > 0) and 10 * log10(p / c) or -200
     if F[i] > -150 then vals[#vals + 1] = F[i] end
   end
+  return F, (#vals > 0) and percentile(vals, 95) or nil
+end
+
+-- Word / syllable onsets, for "Hold tails": the leveling gain only comes back up at the start of a new
+-- word, never on the decay of the previous one (word endings, breaths and room tone keep the held gain).
+-- Onset = fast level (10 ms) rising ONSET_RISE_DB (10 dB) above its lowest point since the last onset, and
+-- loud enough to be speech: within onset_db (<0) of the file's speech level (95th percentile).
+function LEV.onsets(A, onset_db)
+  local ONSET_RISE_DB = 10 -- word-ending bumps rise 6-8 dB, real onsets 10-20+
+  local H = A.H
+  local F, speech = LEV.fast(A)
   local on = {}
-  if #vals == 0 then for i = 1, H do on[i] = false end return on end
-  local floor_db = percentile(vals, 95) + math.min(0, onset_db or -20)
+  if not speech then for i = 1, H do on[i] = false end return on end
+  local floor_db = speech + math.min(0, onset_db or -20)
   local trough = math.huge
   for i = 1, H do
     on[i] = false
@@ -1290,6 +1310,33 @@ local function find_onsets(A, onset_db)
     end
   end
   return on
+end
+
+-- Envelope QC: what the gain does INSIDE the file (the loudness spec can't see it).
+-- g = per-hop gain (dB, any offset: only differences count), measured on the original signal A.
+--  lift  = how much more gain the quiet parts (> low_db under the speech level: breaths, air, word
+--          endings) get than the speech itself (median gain of the hops within 10 dB of the speech level).
+--          90th percentile over the quiet hops, so a few hops don't count. > 0 = quiet parts brought up.
+--  range = spread of the gain over the speech (10th to 90th percentile): how much the envelope reshapes it.
+function LEV.env_qc(A, g, low_db)
+  local F, speech = LEV.fast(A)
+  if not speech then return nil, nil end
+  low_db = math.abs(low_db or 20)
+  local main, low = {}, {}
+  for i = 1, A.H do
+    if F[i] >= speech - 10 then main[#main + 1] = g[i]
+    elseif F[i] < speech - low_db and F[i] > -100 then low[#low + 1] = i end
+  end
+  if #main == 0 then return nil, nil end
+  local mm = percentile(main, 50)
+  local range = percentile(main, 90) - percentile(main, 10)
+  local lift = 0
+  if #low >= n_hops(A, 0.030) then
+    local d = {}
+    for k, i in ipairs(low) do d[k] = g[i] - mm end
+    lift = percentile(d, 90)
+  end
+  return lift, range
 end
 
 -- Short dips on peaks. regions = { {s, e, d}, ... } (consecutive hops, d < 0 dB).
@@ -1625,7 +1672,7 @@ local function plan_item(A, kind, mode, prm, oth)
   local rramp = ramp * rmult
   local simp_eps = clamp(oth.simplify_db or 0.5, 0, 3) -- envelope simplification tolerance (dB)
   -- Hold tails: word onsets, the only places the level layer's gain may come back up
-  local onsets = (oth.hold_tails ~= false and mode ~= MODE_ITEM) and find_onsets(A, oth.onset_db) or nil
+  local onsets = (oth.hold_tails ~= false and mode ~= MODE_ITEM) and LEV.onsets(A, oth.onset_db) or nil
 
   local function flat(v)
     local t = {}
@@ -2040,6 +2087,11 @@ local function plan_item(A, kind, mode, prm, oth)
   local is_peak = mtype == "sample" or mtype == "true"
   plan.clamped = (target - plan.post[mtype]) > (is_peak and 0.5 or math.max(0.5, -(prm.lo or -0.5) + 0.05))
   plan.padded = is_padded(ltype, A.len)
+  -- envelope QC, on the original signal with the final gains
+  if mode ~= MODE_ITEM then
+    local gq = hop_gains(A0, plan.item_db, plan.points)
+    plan.qlift, plan.qrange = LEV.env_qc(A0, gq, oth.qc_low_db)
+  end
   plan.target, plan.limit, plan.mtype = target, limit, mtype
   plan.preP, plan.preL = pre[ptype], pre[ltype]
   plan.postP, plan.postL = plan.post[ptype], plan.post[ltype]
@@ -2205,6 +2257,8 @@ local function flag_issues(rows, oth)
         list[#list + 1] = "MUFFLED"
       end
       if oth.qc_clipping and (r.clips or 0) >= math.max(1, oth.clip_events) then list[#list + 1] = "CLIPPED" end
+      if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then list[#list + 1] = "LIFTED" end
+      if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then list[#list + 1] = "RESHAPED" end
       if #list > 0 then r.issues = table.concat(list, " + ") end
     end
   end
@@ -2218,6 +2272,12 @@ local function issues_detail(r)
   end
   if r.issues and r.issues:find("CLIPPED") then
     t[#t + 1] = string.format("CLIPPED %d flat tops", r.clips or 0)
+  end
+  if r.issues and r.issues:find("LIFTED") then
+    t[#t + 1] = string.format("LIFTED quiet parts %+.1f dB vs speech", r.qlift or 0)
+  end
+  if r.issues and r.issues:find("RESHAPED") then
+    t[#t + 1] = string.format("RESHAPED %.1f dB gain spread on speech", r.qrange or 0)
   end
   return table.concat(t, " + ")
 end
@@ -2998,7 +3058,7 @@ local function finish_job(cancelled)
   flag_issues(J.rows, J.oth)
   local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.cats ~= nil, sub = J.sub, rows = J.rows,
                 prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id,
-                issues_on = J.oth.qc_muffled or J.oth.qc_clipping, hf_on = J.oth.qc_muffled }
+                issues_on = J.oth.qc_muffled or J.oth.qc_clipping or J.oth.qc_env, hf_on = J.oth.qc_muffled }
   if cancelled then
     if J.applied then
       S.status = "Through-FX correction cancelled: the leveling is applied, the corrections done so far are kept (undo to remove them)."
@@ -3070,7 +3130,7 @@ local function finish_job(cancelled)
   end
   local ni = 0
   for _, r in ipairs(J.rows) do if r.issues then ni = ni + 1 end end
-  if ni > 0 then S.status = S.status .. string.format(" %d with recording issues (muffled / clipped).", ni) end
+  if ni > 0 then S.status = S.status .. string.format(" %d with QC issues (muffled / clipped / lifted / reshaped).", ni) end
   if J.chain then
     local nc = 0
     for _, r in ipairs(J.rows) do if r.chain then nc = nc + 1 end end
@@ -3154,7 +3214,7 @@ local function step_job()
               clamped = plan.clamped, is_long = plan.is_long, padded = plan.padded,
               len = A.len, target = plan.target, limit = plan.limit, mtype = plan.mtype, smooth_n = plan.smooth_n,
               cat = cat and cat.name, tie = cat and cat.tie, peak_spec = prm.peak, peak_type = prm.peak_type, cprm = prm,
-              hf = hf_level(q), clips = q.clips, chain = A.chain,
+              hf = hf_level(q), clips = q.clips, chain = A.chain, qlift = plan.qlift, qrange = plan.qrange,
             }
             J.rows[#J.rows + 1] = plan.row
           end
@@ -3163,12 +3223,14 @@ local function step_job()
           local g = current_gains(A)
           local M = measure(A, g, g)
           local lt = effective_loud(prm, A.len)
+          local qlift, qrange
+          if A.env then qlift, qrange = LEV.env_qc(A, g, J.oth.qc_low_db) end
           J.rows[#J.rows + 1] = {
             item = item, name = A.name, len = A.len, M = M,
             peak = M[prm.peak_type], loud = M[lt], ltype = lt, padded = is_padded(lt, A.len),
             leveled = is_leveled(item),
             cat = cat and cat.name, tie = cat and cat.tie, prm = cat and prm or nil, cprm = prm,
-            hf = hf_level(A), clips = A.clips,
+            hf = hf_level(A), clips = A.clips, qlift = qlift, qrange = qrange,
           }
         end
       end
@@ -3682,6 +3744,12 @@ local function draw_params_panel()
       if o.qc_clipping then
         grid_row("  Min flat tops", "clip_events"); o.clip_events = clamp(slider("##clipn", o.clip_events, 1, 20, "%d", "clip_events", nil, true), 1, 1000)
       end
+      grid_row("Envelope QC", "qc_env"); o.qc_env = check("##qcenv", o.qc_env, "qc_env")
+      if o.qc_env then
+        grid_row("  Quiet parts under", "qc_low_db"); o.qc_low_db = clamp(slider("##qclow", o.qc_low_db, 10, 40, "%.0f dB", "qc_low_db"), 5, 60)
+        grid_row("  Lifted above", "qc_lift_db"); o.qc_lift_db = clamp(slider("##qclift", o.qc_lift_db, 0.5, 12, "%.1f dB", "qc_lift_db"), 0, 30)
+        grid_row("  Reshaped above", "qc_range_db"); o.qc_range_db = clamp(slider("##qcrange", o.qc_range_db, 2, 20, "%.1f dB", "qc_range_db"), 0, 40)
+      end
       grid_row("Plan through the chain", "plan_chain"); o.plan_chain = check("##planchain", o.plan_chain, "plan_chain")
       grid_row("Measure via master", "dry_run"); o.dry_run = check("##dryrun", o.dry_run, "dry_run")
       if o.dry_run then
@@ -4080,6 +4148,17 @@ local function draw_results()
       if r.issues:find("CLIPPED") then
         t[#t + 1] = string.format("CLIPPED: %d flat tops (runs of identical samples at the file's peak).\n"
           .. "Clipped at recording (maybe normalized afterwards). De-clip it (RX De-clip) or ask for a retake.", r.clips or 0)
+      end
+      if r.issues:find("LIFTED") then
+        t[#t + 1] = string.format("LIFTED: the quiet parts (more than %.0f dB under the speech: breaths, air, word endings) "
+          .. "get %+.1f dB more gain than the speech (limit %.1f dB).\n"
+          .. "The level is in spec but the leveling brought up what should stay quiet: listen to it, try Ride / Hold tails settings.",
+          math.abs(S.specs.other.qc_low_db), r.qlift or 0, S.specs.other.qc_lift_db)
+      end
+      if r.issues:find("RESHAPED") then
+        t[#t + 1] = string.format("RESHAPED: the envelope moves the speech itself by %.1f dB (10th-90th percentile of its gain, limit %.1f dB).\n"
+          .. "The level is in spec but the performance's own dynamics were changed a lot: listen to it.",
+          r.qrange or 0, S.specs.other.qc_range_db)
       end
       return table.concat(t, "\n\n")
     end
