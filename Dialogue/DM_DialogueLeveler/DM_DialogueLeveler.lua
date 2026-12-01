@@ -2704,10 +2704,6 @@ local function dry_run_stats(items)
   reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 4, true) -- bounds: selected media items
   reaper.GetSetProjectInfo(0, "RENDER_NORMALIZE", 0, true)  -- no render normalization / limiting
   reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, true)   -- no tail
-  -- when the render window stays open at the end ('Auto-close ... when finished' unticked), REAPER returns
-  -- the files without their statistics: auto-close during the dry runs (needs SWS), restored after
-  local close_pref = reaper.SNM_GetIntConfigVar and reaper.SNM_GetIntConfigVar("renderclosewhendone", -1) or -1
-  if close_pref >= 0 then reaper.SNM_SetIntConfigVar("renderclosewhendone", close_pref | 1 | 16) end
   local err
   for _, nch in ipairs(order) do
     local list = groups[nch]
@@ -2715,28 +2711,30 @@ local function dry_run_stats(items)
     reaper.GetSetProjectInfo(0, "RENDER_CHANNELS", nch, true)
     reaper.Main_OnCommand(40289, 0)
     for _, it in ipairs(list) do reaper.SetMediaItemSelected(it, true) end
-    local _, stats = reaper.GetSetProjectInfo_String(0, "RENDER_STATS", DRY_ACTION, false)
-    local res, cur = {}, nil
-    for k, v in (stats or ""):gmatch("(%u+):([^;]*)") do
-      if k == "FILE" then cur = { FILE = v }; res[#res + 1] = cur
-      elseif cur then cur[k] = tonumber(v) or v end
+    -- REAPER sometimes returns the files without any measurement (intermittent): one more try, then an
+    -- error. Never use the item's own values as if they came from the master.
+    local res, ok
+    for _ = 1, 2 do
+      local _, stats = reaper.GetSetProjectInfo_String(0, "RENDER_STATS", DRY_ACTION, false)
+      local cur
+      res = {}
+      for k, v in (stats or ""):gmatch("(%u+):([^;]*)") do
+        if k == "FILE" then cur = { FILE = v }; res[#res + 1] = cur
+        elseif cur then cur[k] = tonumber(v) or v end
+      end
+      ok = #res == #list
+      for _, r in ipairs(res) do
+        if not (r.PEAK or r.TRUEPEAK) or not (r.LUFSI or r.LUFSMMAX or r.RMSMMAX) then ok = false; break end
+      end
+      if ok or #res ~= #list then break end -- a wrong file count is a cancel, not worth a retry
     end
-    if #res ~= #list then
-      err = string.format("dry run returned %d results for %d items (cancelled?)", #res, #list)
+    if not ok then
+      err = #res ~= #list and string.format("dry run returned %d results for %d items (cancelled?)", #res, #list)
+        or "REAPER's dry run returned no peak / loudness statistics (twice)"
       break
     end
-    -- REAPER can return the files without any measurement (render statistics off): never use the
-    -- item's own values as if they came from the master
-    for _, r in ipairs(res) do
-      if not (r.PEAK or r.TRUEPEAK) or not (r.LUFSI or r.LUFSMMAX or r.RMSMMAX) then
-        err = "REAPER's dry run returned no peak / loudness statistics (install SWS, or tick 'Auto-close all render windows when finished' in the Render dialog)"
-        break
-      end
-    end
-    if err then break end
     for i, it in ipairs(list) do map[it] = res[i] end
   end
-  if close_pref >= 0 then reaper.SNM_SetIntConfigVar("renderclosewhendone", close_pref) end
   for _, k in ipairs(RENDER_KEYS) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
   reaper.Main_OnCommand(40289, 0)
   for _, it in ipairs(prev) do
