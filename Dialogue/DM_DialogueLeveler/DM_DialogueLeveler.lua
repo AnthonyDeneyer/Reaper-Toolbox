@@ -2309,6 +2309,7 @@ local function apply_plans(plans, kind, mode, set_name, proj)
       end
       reaper.GetSetMediaItemInfo_String(item, "P_EXT:" .. EXT,
         string.format("%s|%s|%s|%s", set_name, p.cat or proj, kind, MODES[mode]), true)
+      QCOK.set(item, false) -- new leveling: the envelope QC has to be checked again
       reaper.UpdateItemInProject(item)
     end
   end
@@ -2354,6 +2355,7 @@ local function reset_selected_items()
   for _, it in ipairs(items) do
     reaper.SetMediaItemInfo_Value(it, "D_VOL", 1)
     reaper.GetSetMediaItemInfo_String(it, "P_EXT:" .. EXT, "", true)
+    QCOK.set(it, false)
     if remove_take_volume_envelope(it) then envs = envs + 1 end
     reaper.UpdateItemInProject(it)
   end
@@ -2391,7 +2393,38 @@ local function median(l)
   return (l[n // 2] + l[n // 2 + 1]) / 2
 end
 
-local function flag_issues(rows, oth)
+-- Envelope QC approval: the user listened to a LIFTED / RESHAPED item and accepts it. Stored on the item
+-- (P_EXT, saved with the project) until the item is leveled again (or reset, or the approval cleared).
+-- QCOK.get(item) -> date or nil, QCOK.set(item, on), QCOK.env(r, oth, ignore) sets the envelope flags of a row
+local QCOK = { key = "P_EXT:" .. EXT .. "_qcok", flags = { LIFTED = true, RESHAPED = true } }
+
+function QCOK.get(item)
+  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return nil end
+  local _, v = reaper.GetSetMediaItemInfo_String(item, QCOK.key, "", false)
+  return v ~= "" and v or nil
+end
+
+function QCOK.set(item, on)
+  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
+    reaper.GetSetMediaItemInfo_String(item, QCOK.key, on and os.date("%Y-%m-%d %H:%M") or "", true)
+  end
+end
+
+-- (re)computes LIFTED / RESHAPED in r.issues; approved items get r.approved instead (ignore = fresh leveling)
+function QCOK.env(r, oth, ignore)
+  local list = {}
+  for w in (r.issues or ""):gmatch("[%u]+") do if not QCOK.flags[w] then list[#list + 1] = w end end
+  local env = {}
+  if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then env[#env + 1] = "LIFTED" end
+  if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then env[#env + 1] = "RESHAPED" end
+  r.approved = nil
+  local ok = #env > 0 and not ignore and QCOK.get(r.item)
+  if ok then r.approved = ok
+  else for _, w in ipairs(env) do list[#list + 1] = w end end
+  r.issues = #list > 0 and table.concat(list, " + ") or nil
+end
+
+local function flag_issues(rows, oth, ignore_ok)
   local by = {}
   for _, r in ipairs(rows) do
     if not r.skip and r.hf then
@@ -2403,7 +2436,7 @@ local function flag_issues(rows, oth)
   local med = {}
   for k, l in pairs(by) do if #l >= MUFFLE_MIN_N then med[k] = median(l) end end
   for _, r in ipairs(rows) do
-    r.issues, r.hf_med = nil, nil
+    r.issues, r.hf_med, r.approved = nil, nil, nil
     if not r.skip then
       local list = {}
       local m = med[r.cat or ""]
@@ -2412,9 +2445,8 @@ local function flag_issues(rows, oth)
         list[#list + 1] = "MUFFLED"
       end
       if oth.qc_clipping and (r.clips or 0) >= math.max(1, oth.clip_events) then list[#list + 1] = "CLIPPED" end
-      if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then list[#list + 1] = "LIFTED" end
-      if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then list[#list + 1] = "RESHAPED" end
       if #list > 0 then r.issues = table.concat(list, " + ") end
+      QCOK.env(r, oth, ignore_ok)
     end
   end
 end
@@ -3034,7 +3066,7 @@ end
 local RES_KEY  = "results"            -- legacy key (one result set); reports are in results_<family>
 -- RES.fams, RES.label, RES.family(res), RES.load_key(key, byg), RES.show(fam): one local (main chunk has 200 max)
 local RES = { fams = { "level", "analyze", "full" }, label = { level = "Level", analyze = "Analyze", full = "Analyze Full" } }
-local RES_SKIP = { item = true, take = true, env = true, A = true }
+RES.skip = { item = true, take = true, env = true, A = true } -- fields not saved
 
 function RES.family(res)
   if res.kind == "level" then return "level" end
@@ -3064,7 +3096,7 @@ local function ser(v, out, prms)
     out[#out + 1] = "{"
     for k, x in pairs(v) do
       local tk, tx = type(k), type(x)
-      if (tk == "string" or tk == "number") and not RES_SKIP[k]
+      if (tk == "string" or tk == "number") and not RES.skip[k]
          and (tx == "number" or tx == "string" or tx == "boolean" or tx == "table") then
         out[#out + 1] = "["; ser(k, out); out[#out + 1] = "]="
         if tx == "table" and prms and (k == "prm" or k == "cprm") then
@@ -3216,6 +3248,7 @@ function RES.patch_level(res)
       if n.loud and (not r.ltype or n.ltype == r.ltype) then r.postL = n.loud end
       if reaper.ValidatePtr2(0, n.item, "MediaItem*") then r.gain = to_db(reaper.GetMediaItemInfo_Value(n.item, "D_VOL")) end
       r.issues, r.qlift, r.qrange, r.hf, r.hf_med, r.clips = n.issues, n.qlift, n.qrange, n.hf, n.hf_med, n.clips
+      r.approved = n.approved
       r.dry, r.clamped, r.skip = res.dry, false, nil
       r.trace = r.trace or {}
       r.trace[#r.trace + 1] = string.format("Re-measured by Analyze on %s (manual changes included): peak %.1f / loud %.1f, item volume %+.1f dB.",
@@ -3241,12 +3274,52 @@ local function set_results(res)
   reaper.MarkProjectDirty(0) -- the reports are saved with the project
 end
 
+-- approve (on) or clear the approval (not on) of the envelope QC of these items, in every report,
+-- and refresh their QC markers. Returns the number of items changed.
+function QCOK.apply(items, on)
+  local oth = S.specs.other
+  local set, n = {}, 0
+  reaper.Undo_BeginBlock()
+  for _, it in ipairs(items) do
+    if (QCOK.get(it) ~= nil) ~= on then QCOK.set(it, on); n = n + 1 end
+    set[it] = true
+  end
+  local qrows = {}
+  for _, fam in ipairs(RES.fams) do
+    local R = S.res_store and S.res_store[fam]
+    if R then
+      local hit = false
+      for _, r in ipairs(R.rows) do
+        if r.item and set[r.item] and not r.skip then
+          QCOK.env(r, oth)
+          hit = true
+          -- QC marker rows from the report shown (level rows: the final values)
+          if R == S.results and (fam ~= "level" or r.postL) then
+            qrows[#qrows + 1] = fam == "level"
+              and { item = r.item, name = r.name, len = r.len, peak = r.postP, loud = r.postL, ltype = r.ltype, cat = r.cat,
+                    prm = r.prm or r.cprm or R.prm, issues = r.issues, hf = r.hf, hf_med = r.hf_med, clips = r.clips,
+                    qlift = r.qlift, qrange = r.qrange }
+              or r
+          end
+        end
+      end
+      if hit then R.cells = nil; save_results(fam, R) end
+    end
+  end
+  if oth.qc_markers and #qrows > 0 and S.results then
+    qc_markers({ rows = qrows, prm = S.results.prm, proj = S.results.proj, set_name = S.results.set_name })
+  end
+  reaper.Undo_EndBlock(SCRIPT_NAME .. (on and ": approve envelope QC" or ": clear envelope QC approval"), -1)
+  reaper.MarkProjectDirty(0)
+  return n
+end
+
 local function finish_job(cancelled)
   local J = S.job
   S.job = nil
   local dt = reaper.time_precise() - J.t_start
   S.results_id = S.results_id + 1
-  flag_issues(J.rows, J.oth)
+  flag_issues(J.rows, J.oth, J.kind ~= "analyze") -- leveled again: earlier approvals no longer count
   local res = { kind = J.kind == "auto" and "level" or J.kind, auto = J.cats ~= nil, sub = J.sub, rows = J.rows,
                 prm = J.prm, proj = J.proj, set_name = J.set_name, id = S.results_id,
                 issues_on = J.oth.qc_muffled or J.oth.qc_clipping or J.oth.qc_env, hf_on = J.oth.qc_muffled }
@@ -4359,6 +4432,9 @@ local function draw_results()
           .. "The level is in spec but the performance's own dynamics were changed a lot: listen to it.",
           r.qrange or 0, S.specs.other.qc_range_db)
       end
+      if r.issues:find("LIFTED") or r.issues:find("RESHAPED") then
+        t[#t + 1] = "Checked by ear and fine? Right-click the row > Approve envelope QC: it is no longer flagged until the item is leveled again."
+      end
       return table.concat(t, "\n\n")
     end
     R.cells = {}
@@ -4447,7 +4523,16 @@ local function draw_results()
         end
       end
       if R.issues_on and not r.skip then
-        add(r.issues and issues_detail(r) or "", r.issues and ISSUE_COLOR or nil, r.issues and issues_tip(r) or nil)
+        -- approved envelope (LIFTED / RESHAPED checked by the user): a note instead of the flag
+        local ok_txt = r.approved and "Approved by user" or nil
+        local ok_tip = r.approved and string.format("Envelope QC (LIFTED / RESHAPED) checked and approved by the user on %s.\n"
+          .. "Flagged again after the next leveling of this item, or right-click the row > Clear approval.", r.approved) or nil
+        if r.issues then
+          add(issues_detail(r) .. (ok_txt and (" + " .. ok_txt) or ""), ISSUE_COLOR,
+            issues_tip(r) .. (ok_tip and ("\n\n" .. ok_tip) or ""))
+        else
+          add(ok_txt or "", ok_txt and 0x70C070FF or nil, ok_tip)
+        end
         if r.issues then c.oos = true end
       end
       R.cells[#R.cells + 1] = c
@@ -4533,6 +4618,7 @@ local function draw_results()
     local sig = sel_signature()
     local scroll_pending = sig ~= res_sel_sig
     res_sel_sig = sig
+    local ctx_menu = false
     for idx, c in ipairs(R.cells) do
       if S.only_oos and not c.oos then goto next_row end
       ImGui.TableNextRow(ctx)
@@ -4542,6 +4628,11 @@ local function draw_results()
       -- the selectable spans the whole (possibly multi-line) row, the name is drawn over it so it can wrap
       local x0, y0 = ImGui.GetCursorScreenPos(ctx)
       local clicked = ImGui.Selectable(ctx, "##r" .. idx, sel, ImGui.SelectableFlags_SpanAllColumns, 0, c.h or line_h)
+      -- right-click: menu on the selected items (a row outside the selection becomes the selection)
+      if ImGui.IsItemClicked(ctx, ImGui.MouseButton_Right) then
+        if not sel then focus_item(it); res_sel_sig = sel_signature() end
+        ctx_menu = true
+      end
       -- (no cursor restore after the text: the selectable already sized the row, and moving the
       -- cursor without submitting an item trips ImGui's boundary check)
       ImGui.SetCursorScreenPos(ctx, x0, y0)
@@ -4581,6 +4672,33 @@ local function draw_results()
       ::next_row::
     end
     ImGui.EndTable(ctx)
+    if ctx_menu then ImGui.OpenPopup(ctx, "##resctx") end
+  end
+  -- right-click menu: envelope QC approval of the selected items (batch)
+  if ImGui.BeginPopup(ctx, "##resctx") then
+    local flagged, approved = {}, {}
+    for _, r in ipairs(R.rows) do
+      local it = r.item
+      if it and reaper.ValidatePtr2(0, it, "MediaItem*") and reaper.IsMediaItemSelected(it) then
+        if r.issues and (r.issues:find("LIFTED") or r.issues:find("RESHAPED")) then flagged[#flagged + 1] = it end
+        if QCOK.get(it) then approved[#approved + 1] = it end
+      end
+    end
+    if ImGui.MenuItem(ctx, string.format("Approve envelope QC (LIFTED / RESHAPED) - %d item%s", #flagged, #flagged == 1 and "" or "s"),
+                      nil, false, #flagged > 0) then
+      local n = QCOK.apply(flagged, true)
+      S.status = string.format("Envelope QC approved on %d items: no longer flagged until they are leveled again.", n)
+    end
+    if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then
+      ImGui.SetTooltip(ctx, "You listened to these items and the leveling is fine: LIFTED / RESHAPED is replaced by 'Approved by user'\n"
+        .. "(also in the QC markers and the out-of-spec filter) until the item is leveled again.")
+    end
+    if ImGui.MenuItem(ctx, string.format("Clear approval - %d item%s", #approved, #approved == 1 and "" or "s"),
+                      nil, false, #approved > 0) then
+      local n = QCOK.apply(approved, false)
+      S.status = string.format("Approval cleared on %d items: LIFTED / RESHAPED is flagged again.", n)
+    end
+    ImGui.EndPopup(ctx)
   end
 end
 
