@@ -4542,12 +4542,12 @@ local function draw_results()
       -- the selectable spans the whole (possibly multi-line) row, the name is drawn over it so it can wrap
       local x0, y0 = ImGui.GetCursorScreenPos(ctx)
       local clicked = ImGui.Selectable(ctx, "##r" .. idx, sel, ImGui.SelectableFlags_SpanAllColumns, 0, c.h or line_h)
-      local after_x, after_y = ImGui.GetCursorScreenPos(ctx)
+      -- (no cursor restore after the text: the selectable already sized the row, and moving the
+      -- cursor without submitting an item trips ImGui's boundary check)
       ImGui.SetCursorScreenPos(ctx, x0, y0)
       ImGui.PushTextWrapPos(ctx, 0)
       ImGui.Text(ctx, c[1][1])
       ImGui.PopTextWrapPos(ctx)
-      ImGui.SetCursorScreenPos(ctx, after_x, after_y)
       if clicked then
         if (ImGui.GetKeyMods(ctx) & ImGui.Mod_Ctrl) ~= 0 then
           -- Ctrl+click: add / remove this item from the selection
