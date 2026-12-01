@@ -699,6 +699,72 @@ local function is_leveled(item)
   return v ~= nil and v ~= ""
 end
 
+-- Per-item tags stored on the item (P_EXT, saved with the project):
+-- * envelope QC approval: the user listened to a LIFTED / RESHAPED item and accepts it, until the item is
+--   leveled again (or reset, or the approval cleared).
+--   ITAG.get(item) -> date or nil, ITAG.set(item, on), ITAG.env(r, oth, ignore) sets the envelope flags of a row
+-- * fingerprint of what the leveling wrote (item volume, take volume, take volume envelope), taken after the
+--   last pass: a leveled item that no longer matches was adjusted by hand and is not re-leveled without a
+--   clear decision. ITAG.stamp(item), ITAG.edited(item), ITAG.fp(item)
+local ITAG = { key = "P_EXT:" .. EXT .. "_qcok", fkey = "P_EXT:" .. EXT .. "_fp", flags = { LIFTED = true, RESHAPED = true } }
+
+function ITAG.fp(item)
+  local take = reaper.GetActiveTake(item)
+  local t = { string.format("%.5f", reaper.GetMediaItemInfo_Value(item, "D_VOL")) }
+  if take then
+    t[#t + 1] = string.format("%.5f", reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
+    local env = reaper.GetTakeEnvelopeByName(take, "Volume")
+    if env then
+      for i = 0, reaper.CountEnvelopePoints(env) - 1 do
+        local _, tm, v, sh, tn = reaper.GetEnvelopePoint(env, i)
+        t[#t + 1] = string.format("%.4f:%.4f:%d:%.2f", tm, v, sh, tn)
+      end
+    end
+  end
+  local h = -3750763034362895579 -- FNV-1a 64
+  for b in table.concat(t, "|"):gmatch(".") do h = (h ~ b:byte()) * 1099511628211 end
+  return string.format("%x", h)
+end
+
+function ITAG.stamp(item)
+  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
+    reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, ITAG.fp(item), true)
+  end
+end
+
+-- leveled by the tool, then changed by hand (items leveled before the fingerprint existed: never)
+function ITAG.edited(item)
+  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return false end
+  local _, f = reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, "", false)
+  return f ~= "" and is_leveled(item) and f ~= ITAG.fp(item)
+end
+
+function ITAG.get(item)
+  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return nil end
+  local _, v = reaper.GetSetMediaItemInfo_String(item, ITAG.key, "", false)
+  return v ~= "" and v or nil
+end
+
+function ITAG.set(item, on)
+  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
+    reaper.GetSetMediaItemInfo_String(item, ITAG.key, on and os.date("%Y-%m-%d %H:%M") or "", true)
+  end
+end
+
+-- (re)computes LIFTED / RESHAPED in r.issues; approved items get r.approved instead (ignore = fresh leveling)
+function ITAG.env(r, oth, ignore)
+  local list = {}
+  for w in (r.issues or ""):gmatch("[%u]+") do if not ITAG.flags[w] then list[#list + 1] = w end end
+  local env = {}
+  if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then env[#env + 1] = "LIFTED" end
+  if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then env[#env + 1] = "RESHAPED" end
+  r.approved = nil
+  local ok = #env > 0 and not ignore and ITAG.get(r.item)
+  if ok then r.approved = ok
+  else for _, w in ipairs(env) do list[#list + 1] = w end end
+  r.issues = #list > 0 and table.concat(list, " + ") or nil
+end
+
 -- Space separated terms, all must match (case-insensitive). 'a|b' = a or b, '-term' excludes.
 local function name_matches(name, query)
   name = name:lower()
@@ -2392,72 +2458,6 @@ local function median(l)
   local n = #l
   if n % 2 == 1 then return l[(n + 1) // 2] end
   return (l[n // 2] + l[n // 2 + 1]) / 2
-end
-
--- Per-item tags stored on the item (P_EXT, saved with the project):
--- * envelope QC approval: the user listened to a LIFTED / RESHAPED item and accepts it, until the item is
---   leveled again (or reset, or the approval cleared).
---   ITAG.get(item) -> date or nil, ITAG.set(item, on), ITAG.env(r, oth, ignore) sets the envelope flags of a row
--- * fingerprint of what the leveling wrote (item volume, take volume, take volume envelope), taken after the
---   last pass: a leveled item that no longer matches was adjusted by hand and is not re-leveled without a
---   clear decision. ITAG.stamp(item), ITAG.edited(item), ITAG.fp(item)
-local ITAG = { key = "P_EXT:" .. EXT .. "_qcok", fkey = "P_EXT:" .. EXT .. "_fp", flags = { LIFTED = true, RESHAPED = true } }
-
-function ITAG.fp(item)
-  local take = reaper.GetActiveTake(item)
-  local t = { string.format("%.5f", reaper.GetMediaItemInfo_Value(item, "D_VOL")) }
-  if take then
-    t[#t + 1] = string.format("%.5f", reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
-    local env = reaper.GetTakeEnvelopeByName(take, "Volume")
-    if env then
-      for i = 0, reaper.CountEnvelopePoints(env) - 1 do
-        local _, tm, v, sh, tn = reaper.GetEnvelopePoint(env, i)
-        t[#t + 1] = string.format("%.4f:%.4f:%d:%.2f", tm, v, sh, tn)
-      end
-    end
-  end
-  local h = -3750763034362895579 -- FNV-1a 64
-  for b in table.concat(t, "|"):gmatch(".") do h = (h ~ b:byte()) * 1099511628211 end
-  return string.format("%x", h)
-end
-
-function ITAG.stamp(item)
-  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
-    reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, ITAG.fp(item), true)
-  end
-end
-
--- leveled by the tool, then changed by hand (items leveled before the fingerprint existed: never)
-function ITAG.edited(item)
-  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return false end
-  local _, f = reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, "", false)
-  return f ~= "" and is_leveled(item) and f ~= ITAG.fp(item)
-end
-
-function ITAG.get(item)
-  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return nil end
-  local _, v = reaper.GetSetMediaItemInfo_String(item, ITAG.key, "", false)
-  return v ~= "" and v or nil
-end
-
-function ITAG.set(item, on)
-  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
-    reaper.GetSetMediaItemInfo_String(item, ITAG.key, on and os.date("%Y-%m-%d %H:%M") or "", true)
-  end
-end
-
--- (re)computes LIFTED / RESHAPED in r.issues; approved items get r.approved instead (ignore = fresh leveling)
-function ITAG.env(r, oth, ignore)
-  local list = {}
-  for w in (r.issues or ""):gmatch("[%u]+") do if not ITAG.flags[w] then list[#list + 1] = w end end
-  local env = {}
-  if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then env[#env + 1] = "LIFTED" end
-  if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then env[#env + 1] = "RESHAPED" end
-  r.approved = nil
-  local ok = #env > 0 and not ignore and ITAG.get(r.item)
-  if ok then r.approved = ok
-  else for _, w in ipairs(env) do list[#list + 1] = w end end
-  r.issues = #list > 0 and table.concat(list, " + ") or nil
 end
 
 local function flag_issues(rows, oth, ignore_ok)
