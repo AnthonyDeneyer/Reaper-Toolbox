@@ -2721,6 +2721,15 @@ local function dry_run_stats(items)
       err = string.format("dry run returned %d results for %d items (cancelled?)", #res, #list)
       break
     end
+    -- REAPER can return the files without any measurement (render statistics off): never use the
+    -- item's own values as if they came from the master
+    for _, r in ipairs(res) do
+      if not (r.PEAK or r.TRUEPEAK) or not (r.LUFSI or r.LUFSMMAX or r.RMSMMAX) then
+        err = "REAPER's dry run returned no peak / loudness statistics (check that the render statistics are enabled)"
+        break
+      end
+    end
+    if err then break end
     for i, it in ipairs(list) do map[it] = res[i] end
   end
   for _, k in ipairs(RENDER_KEYS) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
