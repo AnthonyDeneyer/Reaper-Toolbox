@@ -2309,7 +2309,7 @@ local function apply_plans(plans, kind, mode, set_name, proj)
       end
       reaper.GetSetMediaItemInfo_String(item, "P_EXT:" .. EXT,
         string.format("%s|%s|%s|%s", set_name, p.cat or proj, kind, MODES[mode]), true)
-      QCOK.set(item, false) -- new leveling: the envelope QC has to be checked again
+      ITAG.set(item, false) -- new leveling: the envelope QC has to be checked again
       reaper.UpdateItemInProject(item)
     end
   end
@@ -2355,7 +2355,8 @@ local function reset_selected_items()
   for _, it in ipairs(items) do
     reaper.SetMediaItemInfo_Value(it, "D_VOL", 1)
     reaper.GetSetMediaItemInfo_String(it, "P_EXT:" .. EXT, "", true)
-    QCOK.set(it, false)
+    ITAG.set(it, false)
+    reaper.GetSetMediaItemInfo_String(it, ITAG.fkey, "", true)
     if remove_take_volume_envelope(it) then envs = envs + 1 end
     reaper.UpdateItemInProject(it)
   end
@@ -2393,32 +2394,67 @@ local function median(l)
   return (l[n // 2] + l[n // 2 + 1]) / 2
 end
 
--- Envelope QC approval: the user listened to a LIFTED / RESHAPED item and accepts it. Stored on the item
--- (P_EXT, saved with the project) until the item is leveled again (or reset, or the approval cleared).
--- QCOK.get(item) -> date or nil, QCOK.set(item, on), QCOK.env(r, oth, ignore) sets the envelope flags of a row
-local QCOK = { key = "P_EXT:" .. EXT .. "_qcok", flags = { LIFTED = true, RESHAPED = true } }
+-- Per-item tags stored on the item (P_EXT, saved with the project):
+-- * envelope QC approval: the user listened to a LIFTED / RESHAPED item and accepts it, until the item is
+--   leveled again (or reset, or the approval cleared).
+--   ITAG.get(item) -> date or nil, ITAG.set(item, on), ITAG.env(r, oth, ignore) sets the envelope flags of a row
+-- * fingerprint of what the leveling wrote (item volume, take volume, take volume envelope), taken after the
+--   last pass: a leveled item that no longer matches was adjusted by hand and is not re-leveled without a
+--   clear decision. ITAG.stamp(item), ITAG.edited(item), ITAG.fp(item)
+local ITAG = { key = "P_EXT:" .. EXT .. "_qcok", fkey = "P_EXT:" .. EXT .. "_fp", flags = { LIFTED = true, RESHAPED = true } }
 
-function QCOK.get(item)
+function ITAG.fp(item)
+  local take = reaper.GetActiveTake(item)
+  local t = { string.format("%.5f", reaper.GetMediaItemInfo_Value(item, "D_VOL")) }
+  if take then
+    t[#t + 1] = string.format("%.5f", reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
+    local env = reaper.GetTakeEnvelopeByName(take, "Volume")
+    if env then
+      for i = 0, reaper.CountEnvelopePoints(env) - 1 do
+        local _, tm, v, sh, tn = reaper.GetEnvelopePoint(env, i)
+        t[#t + 1] = string.format("%.4f:%.4f:%d:%.2f", tm, v, sh, tn)
+      end
+    end
+  end
+  local h = -3750763034362895579 -- FNV-1a 64
+  for b in table.concat(t, "|"):gmatch(".") do h = (h ~ b:byte()) * 1099511628211 end
+  return string.format("%x", h)
+end
+
+function ITAG.stamp(item)
+  if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
+    reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, ITAG.fp(item), true)
+  end
+end
+
+-- leveled by the tool, then changed by hand (items leveled before the fingerprint existed: never)
+function ITAG.edited(item)
+  if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return false end
+  local _, f = reaper.GetSetMediaItemInfo_String(item, ITAG.fkey, "", false)
+  return f ~= "" and is_leveled(item) and f ~= ITAG.fp(item)
+end
+
+function ITAG.get(item)
   if not (item and reaper.ValidatePtr2(0, item, "MediaItem*")) then return nil end
-  local _, v = reaper.GetSetMediaItemInfo_String(item, QCOK.key, "", false)
+  local _, v = reaper.GetSetMediaItemInfo_String(item, ITAG.key, "", false)
   return v ~= "" and v or nil
 end
 
-function QCOK.set(item, on)
+function ITAG.set(item, on)
   if item and reaper.ValidatePtr2(0, item, "MediaItem*") then
-    reaper.GetSetMediaItemInfo_String(item, QCOK.key, on and os.date("%Y-%m-%d %H:%M") or "", true)
+    reaper.GetSetMediaItemInfo_String(item, ITAG.key, on and os.date("%Y-%m-%d %H:%M") or "", true)
   end
 end
 
 -- (re)computes LIFTED / RESHAPED in r.issues; approved items get r.approved instead (ignore = fresh leveling)
-function QCOK.env(r, oth, ignore)
+function ITAG.env(r, oth, ignore)
   local list = {}
-  for w in (r.issues or ""):gmatch("[%u]+") do if not QCOK.flags[w] then list[#list + 1] = w end end
+  for w in (r.issues or ""):gmatch("[%u]+") do if not ITAG.flags[w] then list[#list + 1] = w end end
   local env = {}
   if oth.qc_env and r.qlift and r.qlift > oth.qc_lift_db then env[#env + 1] = "LIFTED" end
   if oth.qc_env and r.qrange and r.qrange > oth.qc_range_db then env[#env + 1] = "RESHAPED" end
   r.approved = nil
-  local ok = #env > 0 and not ignore and QCOK.get(r.item)
+  local ok = #env > 0 and not ignore and ITAG.get(r.item)
   if ok then r.approved = ok
   else for _, w in ipairs(env) do list[#list + 1] = w end end
   r.issues = #list > 0 and table.concat(list, " + ") or nil
@@ -2446,7 +2482,7 @@ local function flag_issues(rows, oth, ignore_ok)
       end
       if oth.qc_clipping and (r.clips or 0) >= math.max(1, oth.clip_events) then list[#list + 1] = "CLIPPED" end
       if #list > 0 then r.issues = table.concat(list, " + ") end
-      QCOK.env(r, oth, ignore_ok)
+      ITAG.env(r, oth, ignore_ok)
     end
   end
 end
@@ -2544,6 +2580,17 @@ local function start_job(kind, sub)
   end
   local skipped = 0
   local oos_note
+  -- items adjusted by hand after their leveling are kept, unless the user ticked 'Include hand-edited' for this run
+  if (kind == "level" or kind == "auto") and S.relevel and not S.incl_edited then
+    local keep, ne = {}, 0
+    for _, it in ipairs(items) do if ITAG.edited(it) then ne = ne + 1 else keep[#keep + 1] = it end end
+    if ne > 0 then
+      items = keep
+      oos_note = string.format(" %d hand-edited items kept as they are (tick 'Include hand-edited' or right-click > Allow re-level).", ne)
+      if #items == 0 then S.status = "Nothing to level:" .. oos_note; return end
+    end
+  end
+  S.incl_edited = false -- a decision for one run only
   if (kind == "level" or kind == "auto") and not S.relevel then
     local keep = {}
     for _, it in ipairs(items) do if is_leveled(it) then skipped = skipped + 1 else keep[#keep + 1] = it end end
@@ -2564,11 +2611,11 @@ local function start_job(kind, sub)
     end
     items = keep
     if in_spec + no_data > 0 then
-      oos_note = string.format(" Out of spec only: %d in spec kept as they are%s.", in_spec,
+      oos_note = (oos_note or "") .. string.format(" Out of spec only: %d in spec kept as they are%s.", in_spec,
         no_data > 0 and string.format(", %d leveled without analysis data skipped (run Analyze first)", no_data) or "")
     end
     if #items == 0 then
-      S.status = "Nothing to re-level:" .. (oos_note or ""):gsub("^ Out of spec only:", "")
+      S.status = "Nothing to re-level:" .. (oos_note or ""):gsub(" Out of spec only:", "")
       return
     end
   end
@@ -3276,12 +3323,12 @@ end
 
 -- approve (on) or clear the approval (not on) of the envelope QC of these items, in every report,
 -- and refresh their QC markers. Returns the number of items changed.
-function QCOK.apply(items, on)
+function ITAG.apply(items, on)
   local oth = S.specs.other
   local set, n = {}, 0
   reaper.Undo_BeginBlock()
   for _, it in ipairs(items) do
-    if (QCOK.get(it) ~= nil) ~= on then QCOK.set(it, on); n = n + 1 end
+    if (ITAG.get(it) ~= nil) ~= on then ITAG.set(it, on); n = n + 1 end
     set[it] = true
   end
   local qrows = {}
@@ -3291,7 +3338,7 @@ function QCOK.apply(items, on)
       local hit = false
       for _, r in ipairs(R.rows) do
         if r.item and set[r.item] and not r.skip then
-          QCOK.env(r, oth)
+          ITAG.env(r, oth)
           hit = true
           -- QC marker rows from the report shown (level rows: the final values)
           if R == S.results and (fam ~= "level" or r.postL) then
@@ -3325,6 +3372,7 @@ local function finish_job(cancelled)
                 issues_on = J.oth.qc_muffled or J.oth.qc_clipping or J.oth.qc_env, hf_on = J.oth.qc_muffled }
   if cancelled then
     if J.applied then
+      for _, p in ipairs(J.plans) do ITAG.stamp(p.A.item) end -- what the tool wrote, to notice manual edits
       S.status = "Through-FX correction cancelled: the leveling is applied, the corrections done so far are kept (undo to remove them)."
       set_results(res)
     else
@@ -3346,8 +3394,11 @@ local function finish_job(cancelled)
     end
   end
   res.dry = J.oth.dry_run and not J.dry_error
-  if J.kind == "auto" then
+  if J.kind == "level" or J.kind == "auto" then
     job_apply(J)
+    for _, p in ipairs(J.plans) do ITAG.stamp(p.A.item) end -- what the tool wrote, to notice manual edits
+  end
+  if J.kind == "auto" then
     local per = {}
     for _, p in ipairs(J.plans) do per[p.cat] = (per[p.cat] or 0) + 1 end
     local nc = 0
@@ -4137,6 +4188,15 @@ local function draw_actions()
   local rv2, v2 = ImGui.Checkbox(ctx, "Out of spec only", S.relevel_oos)
   long_tip("relevel_oos")
   if rv2 then S.relevel_oos = v2; save_ui_state() end
+  -- not saved, unticked again after each run: overwriting manual work is a decision for one run
+  local rv3, v3 = ImGui.Checkbox(ctx, "Include hand-edited (next run)", S.incl_edited == true)
+  if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then
+    ImGui.SetTooltip(ctx, "Items leveled by the tool and then adjusted by hand (item volume, take volume or volume envelope\n"
+      .. "changed: 'EDITED' in the reports) are never re-leveled, so a new run doesn't undo your manual work.\n\n"
+      .. "Tick to re-level them too in the next run (unticked again after it).\n"
+      .. "For a few items: right-click their rows in the report > Allow re-level.")
+  end
+  if rv3 then S.incl_edited = v3 end
   ImGui.Unindent(ctx)
   ImGui.EndDisabled(ctx)
 
@@ -4352,6 +4412,18 @@ local function draw_results()
   end
   ImGui.TextDisabled(ctx, spec_txt)
 
+  -- hand edits made in the arrange view: refresh the EDITED flags when the project changed (throttled)
+  local sc, now = reaper.GetProjectStateChangeCount(0), reaper.time_precise()
+  if R.edit_sc ~= sc and now - (R.edit_t or 0) > 0.5 then
+    R.edit_sc, R.edit_t = sc, now
+    local changed = false
+    for _, r in ipairs(R.rows) do
+      local e = ITAG.edited(r.item) or nil
+      if e ~= r.edited then r.edited = e; changed = true end
+    end
+    if changed then R.cells = nil end
+  end
+
   -- cell texts are built once per result set (also used to measure the column widths)
   if not R.cells then
     local ORANGE, RED, GREY = 0xFFA040FF, 0xFF6060FF, 0x999999FF
@@ -4535,6 +4607,17 @@ local function draw_results()
         end
         if r.issues then c.oos = true end
       end
+      -- leveled by the tool then adjusted by hand: protected from the next runs
+      if r.edited then
+        for i, name in ipairs(R.cols) do
+          if name == "Status" and c[i] then
+            c[i][1] = c[i][1] .. "  EDITED"
+            c[i][3] = (c[i][3] and (c[i][3] .. "\n\n") or "") .. "EDITED: adjusted by hand after its leveling (item volume, take volume or "
+              .. "volume envelope). Not re-leveled by the next runs unless you decide it: 'Include hand-edited' or "
+              .. "right-click > Allow re-level.\nThe values in this report are the ones of the last leveling / analysis: run Analyze to re-check."
+          end
+        end
+      end
       R.cells[#R.cells + 1] = c
     end
     R.n_oos = 0
@@ -4676,17 +4759,32 @@ local function draw_results()
   end
   -- right-click menu: envelope QC approval of the selected items (batch)
   if ImGui.BeginPopup(ctx, "##resctx") then
-    local flagged, approved = {}, {}
+    local flagged, approved, edited = {}, {}, {}
     for _, r in ipairs(R.rows) do
       local it = r.item
       if it and reaper.ValidatePtr2(0, it, "MediaItem*") and reaper.IsMediaItemSelected(it) then
         if r.issues and (r.issues:find("LIFTED") or r.issues:find("RESHAPED")) then flagged[#flagged + 1] = it end
-        if QCOK.get(it) then approved[#approved + 1] = it end
+        if ITAG.get(it) then approved[#approved + 1] = it end
+        if r.edited then edited[#edited + 1] = it end
       end
     end
+    if ImGui.MenuItem(ctx, string.format("Allow re-level - %d hand-edited item%s", #edited, #edited == 1 and "" or "s"),
+                      nil, false, #edited > 0) then
+      reaper.Undo_BeginBlock()
+      for _, it in ipairs(edited) do ITAG.stamp(it) end -- their state now counts as the tool's
+      reaper.Undo_EndBlock(SCRIPT_NAME .. ": allow re-level of hand-edited items", -1)
+      reaper.MarkProjectDirty(0)
+      R.edit_sc = nil -- refresh the EDITED flags
+      S.status = string.format("%d hand-edited items will be re-leveled by the next run (unless edited again).", #edited)
+    end
+    if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then
+      ImGui.SetTooltip(ctx, "These items were adjusted by hand after their leveling, so the runs leave them alone.\n"
+        .. "Allow re-level: the next Level / Auto run levels them again like the others.")
+    end
+    ImGui.Separator(ctx)
     if ImGui.MenuItem(ctx, string.format("Approve envelope QC (LIFTED / RESHAPED) - %d item%s", #flagged, #flagged == 1 and "" or "s"),
                       nil, false, #flagged > 0) then
-      local n = QCOK.apply(flagged, true)
+      local n = ITAG.apply(flagged, true)
       S.status = string.format("Envelope QC approved on %d items: no longer flagged until they are leveled again.", n)
     end
     if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then
@@ -4695,7 +4793,7 @@ local function draw_results()
     end
     if ImGui.MenuItem(ctx, string.format("Clear approval - %d item%s", #approved, #approved == 1 and "" or "s"),
                       nil, false, #approved > 0) then
-      local n = QCOK.apply(approved, false)
+      local n = ITAG.apply(approved, false)
       S.status = string.format("Approval cleared on %d items: LIFTED / RESHAPED is flagged again.", n)
     end
     ImGui.EndPopup(ctx)
