@@ -4475,18 +4475,25 @@ local function draw_results()
       end
       return t, nil, tip
     end
+    -- "Target" column: the row's loudness target and its accepted range, e.g. "-23 (-2/+3)"
+    local function target_txt(r, p)
+      local function n(v, sgn) return (string.format(sgn and "%+.1f" or "%.1f", v):gsub("%.0$", "")) end
+      local _, tgt = effective_loud(p, r.len or 0)
+      return string.format("%s (%s/%s)", n(tgt), n(p.lo, true), n(p.hi, true)), nil,
+        string.format("Accepted range: %.1f to %.1f.", tgt + p.lo, tgt + p.hi)
+    end
     if R.kind == "level" then
       if R.auto then
-        R.cols = { "Take", "Category", "Pre Peak", "Pre Loud", "Item dB", "Dips", "Post Peak", "Post Loud", "Metric", "Status" }
+        R.cols = { "Take", "Category", "Pre Peak", "Pre Loud", "Item dB", "Dips", "Post Peak", "Post Loud", "Target", "Metric", "Status" }
       else
-        R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Metric", "Status" }
+        R.cols = { "Take", "Pre " .. pinfo.short, "Pre Loud", "Item dB", "Dips", "Post " .. pinfo.short, "Post Loud", "Target", "Metric", "Status" }
       end
     elseif R.sub == "full" then
       R.cols = { "Take", "Peak", "TP", "RMS", "LUFS-M", "LUFS-S", "LUFS-I", "Len", "Loud vs target", "Status" }
     elseif R.auto then
-      R.cols = { "Take", "Category", "Peak", "Loud", "Metric", "Peak vs limit", "Loud vs target", "Status" }
+      R.cols = { "Take", "Category", "Peak", "Loud", "Target", "Metric", "Peak vs limit", "Loud vs target", "Status" }
     else
-      R.cols = { "Take", pinfo.short, "Loud", "Metric", "Peak vs limit", "Loud vs target", "Status" }
+      R.cols = { "Take", pinfo.short, "Loud", "Target", "Metric", "Peak vs limit", "Loud vs target", "Status" }
     end
     local full_hf = R.kind ~= "level" and R.sub == "full" and R.hf_on
     if full_hf then table.insert(R.cols, 8, "HF") end -- after LUFS-I
@@ -4550,6 +4557,7 @@ local function draw_results()
             pover and string.format("Estimated peak after leveling is over the spec (%.1f %s). Run Analyze to check the real value.",
               r.peak_spec or qp.peak, type_info(PEAK_TYPES, qp.peak_type).unit) or nil)
           add(fmt_db(r.postL), r.clamped and ORANGE or nil, ctip)
+          add(target_txt(r, qp))
           add(metric_txt(r))
           -- status from the final values (through the master when measured there), like Analyze
           local q = { peak = r.postP, loud = r.postL, len = r.len, prm = qp }
@@ -4601,6 +4609,7 @@ local function draw_results()
           add(st .. (r.padded and " (too short)" or "") .. (r.leveled and "  *" or ""), scol, stip)
         else
           add(fmt_db(r.peak)); add(fmt_db(r.loud))
+          add(target_txt(r, prm))
           add(metric_txt(r))
           add(fmt_delta(r.peak - prm.peak)); add(fmt_delta(dl))
           add(st .. (r.leveled and "  *" or ""), scol, stip)
