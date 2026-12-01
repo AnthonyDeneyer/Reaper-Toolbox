@@ -2704,6 +2704,10 @@ local function dry_run_stats(items)
   reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 4, true) -- bounds: selected media items
   reaper.GetSetProjectInfo(0, "RENDER_NORMALIZE", 0, true)  -- no render normalization / limiting
   reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, true)   -- no tail
+  -- when the render window stays open at the end ('Auto-close ... when finished' unticked), REAPER returns
+  -- the files without their statistics: auto-close during the dry runs (needs SWS), restored after
+  local close_pref = reaper.SNM_GetIntConfigVar and reaper.SNM_GetIntConfigVar("renderclosewhendone", -1) or -1
+  if close_pref >= 0 then reaper.SNM_SetIntConfigVar("renderclosewhendone", close_pref | 1 | 16) end
   local err
   for _, nch in ipairs(order) do
     local list = groups[nch]
@@ -2725,13 +2729,14 @@ local function dry_run_stats(items)
     -- item's own values as if they came from the master
     for _, r in ipairs(res) do
       if not (r.PEAK or r.TRUEPEAK) or not (r.LUFSI or r.LUFSMMAX or r.RMSMMAX) then
-        err = "REAPER's dry run returned no peak / loudness statistics (check that the render statistics are enabled)"
+        err = "REAPER's dry run returned no peak / loudness statistics (install SWS, or tick 'Auto-close all render windows when finished' in the Render dialog)"
         break
       end
     end
     if err then break end
     for i, it in ipairs(list) do map[it] = res[i] end
   end
+  if close_pref >= 0 then reaper.SNM_SetIntConfigVar("renderclosewhendone", close_pref) end
   for _, k in ipairs(RENDER_KEYS) do reaper.GetSetProjectInfo(0, k, saved[k], true) end
   reaper.Main_OnCommand(40289, 0)
   for _, it in ipairs(prev) do
