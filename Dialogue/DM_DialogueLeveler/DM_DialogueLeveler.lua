@@ -4362,6 +4362,7 @@ local function draw_results()
       return table.concat(t, "\n\n")
     end
     R.cells = {}
+    R.hcap = nil -- row heights to recompute
     for _, r in ipairs(R.rows) do
       local c = { { r.name ~= "" and r.name or "(unnamed)" } }
       local function add(txt, col, tip) c[#c + 1] = { txt, col, tip } end
@@ -4477,17 +4478,54 @@ local function draw_results()
   local nshown = S.only_oos and (R.n_oos or 0) or #R.cells
   local vbar = ((nshown + 1) * row_h + 4 > avail_h) and ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize) or 0
   -- per column: cell padding on both sides + 1 px border; +2 for the outer borders
-  local free = avail_w - vbar - ncol * (padx * 2 + 1) - 2 - total
+  local fixed = ncol * (padx * 2 + 1) + 2
+  local free = avail_w - vbar - fixed - total
   local add_w = free >= 0 and math.floor(free / ncol) or 0
+  -- too wide: cap the widest columns so the table fits the frame, their text wraps onto more lines
+  -- (rows get taller, so count the vertical scrollbar in); horizontal scroll only if even that can't fit
+  local cap, scroll_x = nil, false
+  if free < 0 then
+    vbar = ImGui.GetStyleVar(ctx, ImGui.StyleVar_ScrollbarSize)
+    local room = avail_w - vbar - fixed
+    local sorted = {}
+    for i = 1, ncol do sorted[i] = R.req[i] end
+    table.sort(sorted)
+    local left = room
+    for k = 1, ncol do
+      local share = left / (ncol - k + 1)
+      if sorted[k] > share then cap = math.floor(share); break end
+      left = left - sorted[k]
+    end
+    local min_w = math.ceil(ImGui.CalcTextSize(ctx, "-00.0 dB") + 2)
+    if cap and cap < min_w then cap = min_w; scroll_x = true end
+  end
+  local function col_w(i) return (cap and math.min(R.req[i], cap) or R.req[i]) + add_w end
+  -- row heights with the wrapped columns (recomputed only when the cap changes)
+  local line_h = ImGui.GetTextLineHeight(ctx)
+  if R.hcap ~= (cap or 0) then
+    R.hcap = cap or 0
+    for _, c in ipairs(R.cells) do
+      local h = line_h
+      if cap then
+        for i = 1, ncol do
+          if R.req[i] > cap and c[i] and c[i][1] ~= "" then
+            local _, th = ImGui.CalcTextSize(ctx, c[i][1], nil, nil, false, col_w(i))
+            if th > h then h = th end
+          end
+        end
+      end
+      c.h = h
+    end
+  end
 
   local flags = ImGui.TableFlags_Borders | ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY
               | ImGui.TableFlags_SizingFixedFit | ImGui.TableFlags_NoSavedSettings
-  if free < 0 then flags = flags | ImGui.TableFlags_ScrollX end -- only when the content can't fit
+  if scroll_x then flags = flags | ImGui.TableFlags_ScrollX end -- only when even wrapping can't fit
   -- the id changes with the widths so ImGui applies the new ones (it only reads them when a table is created)
-  if ImGui.BeginTable(ctx, string.format("##res%d_%d_%d", R.id or 0, add_w, free < 0 and 1 or 0), ncol, flags, 0, 0) then
+  if ImGui.BeginTable(ctx, string.format("##res%d_%d_%d", R.id or 0, add_w, cap or 0), ncol, flags, 0, 0) then
     ImGui.TableSetupScrollFreeze(ctx, 1, 1)
     for i, c in ipairs(R.cols) do
-      ImGui.TableSetupColumn(ctx, c, ImGui.TableColumnFlags_WidthFixed, R.req[i] + add_w)
+      ImGui.TableSetupColumn(ctx, c, ImGui.TableColumnFlags_WidthFixed, col_w(i))
     end
     ImGui.TableHeadersRow(ctx)
     -- rows follow the project's item selection: a row is highlighted while its item is selected,
@@ -4501,7 +4539,16 @@ local function draw_results()
       ImGui.TableNextColumn(ctx)
       local it = R.rows[idx].item
       local sel = it ~= nil and reaper.ValidatePtr2(0, it, "MediaItem*") and reaper.IsMediaItemSelected(it)
-      if ImGui.Selectable(ctx, c[1][1] .. "##r" .. idx, sel, ImGui.SelectableFlags_SpanAllColumns) then
+      -- the selectable spans the whole (possibly multi-line) row, the name is drawn over it so it can wrap
+      local x0, y0 = ImGui.GetCursorScreenPos(ctx)
+      local clicked = ImGui.Selectable(ctx, "##r" .. idx, sel, ImGui.SelectableFlags_SpanAllColumns, 0, c.h or line_h)
+      local after_x, after_y = ImGui.GetCursorScreenPos(ctx)
+      ImGui.SetCursorScreenPos(ctx, x0, y0)
+      ImGui.PushTextWrapPos(ctx, 0)
+      ImGui.Text(ctx, c[1][1])
+      ImGui.PopTextWrapPos(ctx)
+      ImGui.SetCursorScreenPos(ctx, after_x, after_y)
+      if clicked then
         if (ImGui.GetKeyMods(ctx) & ImGui.Mod_Ctrl) ~= 0 then
           -- Ctrl+click: add / remove this item from the selection
           if it and reaper.ValidatePtr2(0, it, "MediaItem*") then
@@ -4518,7 +4565,9 @@ local function draw_results()
         ImGui.TableNextColumn(ctx)
         local cell = c[i]
         if cell and cell[1] ~= "" then
+          ImGui.PushTextWrapPos(ctx, 0) -- capped columns wrap inside their cell
           if cell[2] then ImGui.TextColored(ctx, cell[2], cell[1]) else ImGui.Text(ctx, cell[1]) end
+          ImGui.PopTextWrapPos(ctx)
           if cell[3] and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort | ImGui.HoveredFlags_AllowWhenOverlappedByItem) then
             if ImGui.BeginTooltip(ctx) then
               ImGui.PushTextWrapPos(ctx, ImGui.GetFontSize(ctx) * 30)
