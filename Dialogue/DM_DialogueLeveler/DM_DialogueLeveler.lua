@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.6.0
+-- @version 1.7.0
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.6.0"
+local VERSION      = "1.7.0"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -4386,7 +4386,7 @@ local function draw_results()
   local rv
   rv, S.only_oos = ImGui.Checkbox(ctx, string.format("Out-of-spec only (%d)", R.n_oos or 0), S.only_oos or false)
   if ImGui.IsItemHovered(ctx) then
-    ImGui.SetTooltip(ctx, "Shows only the items out of spec (LOUD / QUIET / PEAK OVER), the items with a recording issue (MUFFLED / CLIPPED) and the items whose name matches no category.\nClick a row to jump to its item.")
+    ImGui.SetTooltip(ctx, "Shows only the items out of spec (LOUD / QUIET / PEAK OVER), the items with a recording issue (MUFFLED / CLIPPED) and the items whose name matches no category.\nClick a row to jump to its item, Ctrl+click to add / remove one, Shift+click to select a range.")
   end
   ImGui.SameLine(ctx)
   if ImGui.Button(ctx, "Clear QC markers") then
@@ -4747,13 +4747,39 @@ local function draw_results()
       ImGui.Text(ctx, c[1][1])
       ImGui.PopTextWrapPos(ctx)
       if clicked then
-        if (ImGui.GetKeyMods(ctx) & ImGui.Mod_Ctrl) ~= 0 then
+        local mods = ImGui.GetKeyMods(ctx)
+        local ctrl, shift = (mods & ImGui.Mod_Ctrl) ~= 0, (mods & ImGui.Mod_Shift) ~= 0
+        local a = S.res_anchor
+        if shift and a and reaper.ValidatePtr2(0, a, "MediaItem*") and it and reaper.ValidatePtr2(0, it, "MediaItem*") then
+          -- Shift+click: the rows shown from the anchor (last plain / Ctrl click) to this one;
+          -- Ctrl+Shift adds them to the selection, Shift alone replaces it
+          local shown, pa, pb = {}, nil, nil
+          for j, cj in ipairs(R.cells) do
+            local ij = R.rows[j].item
+            if (not S.only_oos or cj.oos) and ij and reaper.ValidatePtr2(0, ij, "MediaItem*") then
+              shown[#shown + 1] = ij
+              if ij == a then pa = #shown end
+              if ij == it then pb = #shown end
+            end
+          end
+          local range = {}
+          if pa and pb then
+            for k = math.min(pa, pb), math.max(pa, pb) do range[#range + 1] = shown[k] end
+          else
+            range[1] = it -- anchor hidden by the filter: just this row
+          end
+          if not ctrl then select_only(range)
+          else for _, ij in ipairs(range) do reaper.SetMediaItemSelected(ij, true) end end
+          reaper.UpdateArrange()
+        elseif ctrl then
           -- Ctrl+click: add / remove this item from the selection
           if it and reaper.ValidatePtr2(0, it, "MediaItem*") then
             reaper.SetMediaItemSelected(it, not sel); reaper.UpdateArrange()
           end
+          S.res_anchor = it
         else
           focus_item(it)
+          S.res_anchor = it
         end
         res_sel_sig = sel_signature() -- our own click: don't scroll
         scroll_pending = false
