@@ -1,5 +1,5 @@
 -- @description DM Dialogue Leveler (inspired by Naughty Dog's GDC "Customized Reaper Pipeline for Dialogue" leveling tool)
--- @version 1.7.0
+-- @version 1.7.1
 -- @author DM
 -- @about
 --   Batch dialogue leveler for REAPER (ReaImGui).
@@ -13,7 +13,7 @@
 --   Requires ReaImGui (ReaPack > ReaTeam Extensions).
 
 local SCRIPT_NAME  = "DM Dialogue Leveler"
-local VERSION      = "1.7.0"
+local VERSION      = "1.7.1"
 local EXT          = "DM_DialogueLeveler"
 local SPEC_VERSION = 4
 local FINE_HOP     = 0.005 -- analysis resolution (s): 5 ms blocks, every window is built from them
@@ -2949,7 +2949,7 @@ local function dry_correct_step(J)
   local batch = {}
   for k = J.di, last do batch[#batch + 1] = plans[k].A.item end
   local map, err = dry_run_stats(batch)
-  if not map then J.dry_error = err; J.di = #plans + 1; J.pass = DRY_PASSES; return end
+  if not map then J.dry_error = err; J.di = #plans + 1; J.pass = DRY_PASSES + 1; return end -- stop: no end-of-pass on items not measured
   for k = J.di, last do
     local p = plans[k]
     local st = map[p.A.item]
@@ -3021,7 +3021,7 @@ local function dry_correct_step(J)
   if J.di > #plans then
     -- end of a pass: apply the corrections in one undo point, then re-measure the corrected items
     local next_list = {}
-    for _, p in ipairs(plans) do if p.err ~= 0 then next_list[#next_list + 1] = p end end
+    for _, p in ipairs(plans) do if (p.err or 0) ~= 0 then next_list[#next_list + 1] = p end end
     if #next_list > 0 then
       reaper.Undo_BeginBlock()
       reaper.PreventUIRefresh(1)
