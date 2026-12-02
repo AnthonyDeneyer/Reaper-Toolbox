@@ -3391,8 +3391,8 @@ local function finish_job(cancelled)
       S.status = "Through-FX correction cancelled: the leveling is applied, the corrections done so far are kept (undo to remove them)."
       set_results(res)
     else
+      -- the table stays as it was before the run (no partial Analyze results)
       S.status = string.format("Cancelled after %d / %d items. Nothing was changed.", J.i - 1, #J.items)
-      if J.kind == "analyze" then set_results(res) end
     end
     return
   end
