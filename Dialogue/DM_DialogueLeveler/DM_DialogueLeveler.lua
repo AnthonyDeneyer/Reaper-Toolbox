@@ -3325,10 +3325,13 @@ end
 local function set_results(res)
   local fam = RES.family(res)
   S.res_store = S.res_store or {}
+  -- the rows of this run only: RES.merge puts the earlier rows of the report into res.rows
+  local fresh = { rows = res.rows, dry = res.dry, issues_on = res.issues_on }
   S.res_store[fam] = RES.merge(S.res_store[fam], res)
   save_results(fam, S.res_store[fam])
   -- re-check of leveled items while the Level report is shown: update it and keep it on screen
-  local keep = fam ~= "level" and S.res_view == "level" and RES.patch_level(res)
+  -- (with this run's measurements only, never the older Analyze rows taken before the leveling)
+  local keep = fam ~= "level" and S.res_view == "level" and RES.patch_level(fresh)
   RES.show(keep and "level" or fam)
   reaper.MarkProjectDirty(0) -- the reports are saved with the project
 end
