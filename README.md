@@ -1,49 +1,60 @@
-# Toolbox
+# Reaper Toolbox
 
-Scripts REAPER de DEMUTE. Un seul repo, un dossier par catégorie.
+A collection of REAPER scripts. A single repo, one folder per category.
 
-| Script | Rôle | ReaImGui |
+| Script | Purpose | ReaImGui |
 |---|---|---|
-| **Dialogue** / [DM_DialogueLeveler](Dialogue/DM_DialogueLeveler) | Leveling et QC de dialogues par lots (peak / loudness) | oui |
-| **FX** / [DM_FX_Link](FX/DM_FX_Link) | Lie plusieurs instances du même plugin (track, input et take FX) | oui |
-| **Items** / DM_Items - Reposition | Espace les items comme un random container Wwise : ordre, délai, trigger rate ou crossfade aléatoires | oui (0.10+) |
-| **Items** / DM_Items - Randomize envelope | LFO ou motif aléatoire sur les enveloppes de take | oui (0.10+) |
-| **Items** / DM_Items - Render in place selected items | Glue chaque item sélectionné avec ses take FX, pre-roll et tail | oui (0.10+) |
-| **Items** / DM_Items - Shepard Tone | Construit un Shepard tone à partir de l'item sélectionné | oui (0.10+) |
-| **Items** / DM_Items - Trim from Anchor | Trim les items autour du snap offset, du début ou de la fin | oui |
-| **Markers** / DM_Markers - Add at start of selected items | Ajoute un marqueur au début de chaque item sélectionné | non |
-| **MIDI** / [DM_MIDI_PerformanceEditor](MIDI/DM_MIDI_PerformanceEditor) | Édite les performances MIDI MPE : enveloppes, vélocité, patterns, auto channel (SWS) | oui (0.10+) |
-| **MIDI** / [SBS_Midi to Sheet Music](MIDI/SBS_Midi%20to%20Sheet%20Music) | Affiche les tracks MIDI du projet en partition | oui (0.10+) |
-| **Session** / [DM_Session - Prepare Video Regions](Session/DM_Session%20-%20Prepare%20Video%20Regions) | Duplique les items avec espacement, régions et marqueurs | oui |
-| **Subproject** / DM_Subproject - Rename Pieces | Renomme les morceaux de subproject d'après l'item qu'ils couvrent | non |
-| **Takes** / DM_Takes - Align stretch markers to markers | Cale les stretch markers sur les marqueurs de projet les plus proches | non |
-| **Takes** / DM_Takes - Reset gain to 0dB | Remet le volume des takes à 0 dB, polarité conservée | non |
-| **Tracks** / DM_Tracks - Create bus above selected tracks and send to it | Crée un bus au-dessus des tracks sélectionnées et les y envoie | non |
+| **Dialogue** / [DM_DialogueLeveler](Dialogue/DM_DialogueLeveler) | Batch dialogue leveling and QC (peak / loudness) | yes |
+| **FX** / [DM_FX_Link](FX/DM_FX_Link) | Links multiple instances of the same plugin (track, input and take FX) | yes |
+| **Items** / DM_Items - Reposition | Spaces items like a Wwise random container: random order, delay, trigger rate or crossfade | yes (0.10+) |
+| **Items** / DM_Items - Randomize envelope | LFO or random pattern on take envelopes | yes (0.10+) |
+| **Items** / DM_Items - Render in place selected items | Glues each selected item with its take FX, pre-roll and tail | yes (0.10+) |
+| **Items** / DM_Items - Shepard Tone | Builds a Shepard tone from the selected item | yes (0.10+) |
+| **Items** / DM_Items - Trim from Anchor | Trims items around the snap offset, start or end | yes |
+| **Markers** / DM_Markers - Add at start of selected items | Adds a marker at the start of each selected item | no |
+| **MIDI** / [DM_MIDI_PerformanceEditor](MIDI/DM_MIDI_PerformanceEditor) | Edits MPE MIDI performances: envelopes, velocity, patterns, auto channel (SWS) | yes (0.10+) |
+| **MIDI** / [SBS_Midi to Sheet Music](MIDI/SBS_Midi%20to%20Sheet%20Music) | Displays the project's MIDI tracks as sheet music | yes (0.10+) |
+| **Session** / [DM_Session - Prepare Video Regions](Session/DM_Session%20-%20Prepare%20Video%20Regions) | Duplicates items with spacing, regions and markers | yes |
+| **Subproject** / DM_Subproject - Rename Pieces | Renames subproject pieces after the item they cover | no |
+| **Takes** / DM_Takes - Align stretch markers to markers | Snaps stretch markers to the nearest project markers | no |
+| **Takes** / DM_Takes - Reset gain to 0dB | Resets take volume to 0 dB, preserving polarity | no |
+| **Tracks** / DM_Tracks - Create bus above selected tracks and send to it | Creates a bus above the selected tracks and sends them to it | no |
 
 ## Installation
 
-REAPER : *Actions > Show action list > New action > Load ReaScript*, puis choisir le `.lua`.
-ReaImGui s'installe avec ReaPack (dépôt ReaTeam Extensions).
+In REAPER: *Actions > Show action list > New action > Load ReaScript*, then choose the `.lua` file.
+Install ReaImGui through ReaPack (ReaTeam Extensions repository).
 
-Les specs du Dialogue Leveler (`DM_DialogueLeveler_Specs.toml`) restent en local et sont ignorées par git.
-Sans ce fichier, le script en crée un avec ses valeurs par défaut au premier lancement.
+The Dialogue Leveler specs (`DM_DialogueLeveler_Specs.toml`) stay local and are ignored by git.
+If the file is missing, the script creates one with its default values on first launch.
+
+## Shared look (ReaImGui)
+
+All ReaImGui tools get the DM-XYZ-Pad look from `Lib/DM_UI.lua`, which must be shipped with them.
+This file is a **copy**: the source is the `DemuteReaImGui` repo, whose `sync.ps1` updates the copy. Do not edit it here.
+
+```lua
+local dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local UI = dofile(dir .. '../Lib/DM_UI.lua')   -- '../../Lib/' from a subfolder
+local ImGui = UI.imgui('0.10')                 -- instead of require('imgui')('0.10')
+```
 
 ## Conventions
 
-- **Nom** : `DM_<Catégorie> - <Action>.lua`, dans le dossier `<Catégorie>/`.
-- **Plusieurs fichiers** : un sous-dossier au nom du script, dans sa catégorie.
-- **En-tête** : `@description`, `@author`, `@version`, `@about` ; `@noindex` pour les modules.
-- **Commits** : commencer par le nom du script, ex. `DM_Items - Trim from Anchor: fix ...`.
-- **Branches** : temporaires, une par modif (`trim-from-anchor/fix-xyz`), fusionnées dans `main`.
+- **Name**: `DM_<Category> - <Action>.lua`, in the `<Category>/` folder.
+- **Multiple files**: a subfolder named after the script, inside its category.
+- **Header**: `@description`, `@author`, `@version`, `@about`; `@noindex` for modules.
+- **Commits**: start with the script name, e.g. `DM_Items - Trim from Anchor: fix ...`.
+- **Branches**: temporary, one per change (`trim-from-anchor/fix-xyz`), merged into `main`.
 
-Historique d'un seul script :
+History of a single script:
 
 ```
 git log -- "Items/DM_Items - Trim from Anchor.lua"
 ```
 
-## Historique importé
+## Imported history
 
-`DM_DialogueLeveler` (repo `ReaDialogLeveler`), `DM_Session - Prepare Video Regions`
-(repo `Reaper Video Setter`) et `DM_MIDI_PerformanceEditor` (repo local) ont été importés avec tous leurs commits. Le hash d'origine
-est dans la ligne `Imported-From` de chaque message.
+`DM_DialogueLeveler` (`ReaDialogLeveler` repo), `DM_Session - Prepare Video Regions`
+(`Reaper Video Setter` repo) and `DM_MIDI_PerformanceEditor` (local repo) were imported with all their commits. The original hash
+is in the `Imported-From` line of each message.
