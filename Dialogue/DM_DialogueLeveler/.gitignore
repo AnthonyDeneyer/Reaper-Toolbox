@@ -1,2 +1,4 @@
 Resources/
 *.bak
+# Archived versions: local only
+Versions/
