@@ -5,3 +5,6 @@
 *.bak
 Thumbs.db
 .DS_Store
+
+# Loudness specs: local only, never commit
+DM_DialogueLeveler_Specs*

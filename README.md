@@ -16,6 +16,9 @@ Scripts REAPER de DEMUTE. Un seul repo, un dossier par catégorie.
 REAPER : *Actions > Show action list > New action > Load ReaScript*, puis choisir le `.lua`.
 ReaImGui s'installe avec ReaPack (dépôt ReaTeam Extensions).
 
+Les specs du Dialogue Leveler (`DM_DialogueLeveler_Specs.toml`) restent en local et sont ignorées par git.
+Sans ce fichier, le script en crée un avec ses valeurs par défaut au premier lancement.
+
 ## Conventions
 
 - **Nom** : `DM_<Catégorie> - <Action>.lua`, dans le dossier `<Catégorie>/`.
