@@ -1,0 +1,7 @@
+# Local tool settings
+.claude/
+
+# Leftovers
+*.bak
+Thumbs.db
+.DS_Store
