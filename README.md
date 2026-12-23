@@ -6,6 +6,7 @@ Scripts REAPER de DEMUTE. Un seul repo, un dossier par catégorie.
 |---|---|---|
 | **Dialogue** / [DM_DialogueLeveler](Dialogue/DM_DialogueLeveler) | Leveling et QC de dialogues par lots (peak / loudness) | oui |
 | **FX** / [DM_FX_Link](FX/DM_FX_Link) | Lie plusieurs instances du même plugin (track, input et take FX) | oui |
+| **Items** / DM_Items - Reposition | Espace les items comme un random container Wwise : ordre, délai, trigger rate ou crossfade aléatoires | oui (0.10+) |
 | **Items** / DM_Items - Randomize envelope | LFO ou motif aléatoire sur les enveloppes de take | oui (0.10+) |
 | **Items** / DM_Items - Render in place selected items | Glue chaque item sélectionné avec ses take FX, pre-roll et tail | oui (0.10+) |
 | **Items** / DM_Items - Shepard Tone | Construit un Shepard tone à partir de l'item sélectionné | oui (0.10+) |
