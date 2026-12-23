@@ -1,10 +1,12 @@
--- DM_Session - Prepare Video Regions.lua
--- Main entry point for DM Session - Prepare Video Regions script
---
--- Description: Duplicate selected items with custom spacing, aligned to seconds,
---              with automatic region and marker creation
--- Author: DEMUTE
--- Version: 1.0.0
+-- @description Session - Prepare Video Regions
+-- @author DEMUTE
+-- @version 1.0.0
+-- @provides
+--   DM_Session - Prepare Video Regions_Core.lua
+--   DM_Session - Prepare Video Regions_GUI.lua
+-- @about
+--   Duplicates the selected items with custom spacing, aligned to seconds,
+--   with automatic region and marker creation. Requires ReaImGui.
 
 -- Get script directory
 local script_path = debug.getinfo(1, "S").source:match [[^@?(.*[\/])[^\/]-$]]

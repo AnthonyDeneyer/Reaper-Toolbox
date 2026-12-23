@@ -1,4 +1,5 @@
 -- @description Items - Render in place selected items (one glue per item, take FX, pre-roll / tail)
+-- @author Anthony Deneyer
 -- @version 2.0
 -- @about
 --   Glues every selected item on its own, its take FX chain baked in, with some

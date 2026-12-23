@@ -1,3 +1,4 @@
+-- @noindex
 -- DM_Session - Prepare Video Regions_Core.lua
 -- Core logic for item duplication, timeline calculation, and region/marker creation
 

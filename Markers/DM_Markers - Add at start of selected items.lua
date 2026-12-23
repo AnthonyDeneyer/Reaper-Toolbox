@@ -1,3 +1,9 @@
+-- @description Markers - Add at start of selected items
+-- @author Anthony Deneyer
+-- @version 1.0.0
+-- @about
+--   Adds a project marker at the start of each selected item.
+
 -- Crée un marqueur au début de chaque item sélectionné
 
 -- Compte le nombre d'items sélectionnés

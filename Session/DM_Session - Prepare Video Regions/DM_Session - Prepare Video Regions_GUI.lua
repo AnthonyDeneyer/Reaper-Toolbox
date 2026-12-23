@@ -1,3 +1,4 @@
+-- @noindex
 -- DM_Session - Prepare Video Regions_GUI.lua
 -- ReaImGui interface for item duplication configuration
 
