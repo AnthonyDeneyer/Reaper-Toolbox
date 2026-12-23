@@ -12,7 +12,7 @@ local viewkeys = require('sheet.viewkeys')
 local M = {}
 
 local T = notation.TPQ
-local P, SC = theme.P, theme.SCORE
+local P, SC = theme.P, theme.SCORE   -- theme.init has run: filled by Lib/DM_UI
 
 local TITLE = 'MIDI to Sheet Music'
 local EXT = 'SBS_MidiSheet'
@@ -821,14 +821,8 @@ local function frame()
   if S.need_build then S.need_build = false; build() end
   update_solo_mute()
 
-  local fonts = 0
-  if S.ui_font then I.PushFont(ctx, S.ui_font, theme.FONT_SIZE); fonts = 1 end
-  local c, v = theme.push(I, ctx)
-  if S.compact then
-    -- Compact: the score alone, with a thin margin.
-    I.PushStyleVar(ctx, I.StyleVar_WindowPadding, 3, 3)
-    v = v + 1
-  end
+  -- Compact: the score alone, with a thin margin.
+  theme.set_compact(S.compact)
   I.SetNextWindowSize(ctx, 1100, 650, I.Cond_FirstUseEver)
   local visible, open = I.Begin(ctx, TITLE, true, I.WindowFlags_NoScrollbar | I.WindowFlags_NoScrollWithMouse)
   if visible then
@@ -850,8 +844,6 @@ local function frame()
     end
     I.End(ctx)
   end
-  theme.pop(I, ctx, c, v)
-  if fonts > 0 then I.PopFont(ctx) end
   return open
 end
 
@@ -860,7 +852,7 @@ function M.run(ImGui, script_dir)
   S.ctx = ImGui.CreateContext(TITLE)
   local path = smufl.find_font(script_dir)
   S.metrics = path and smufl.load_metrics(path) or nil
-  S.ui_font, S.music_font = theme.create_fonts(ImGui, S.ctx, S.metrics and path or nil)
+  S.music_font = theme.create_music_font(ImGui, S.ctx, S.metrics and path or nil)
   if not S.music_font then S.metrics = nil end
   S.grid_id = get_ext('grid', '16')
   S.follow = get_ext('follow', '1') == '1'

@@ -25,8 +25,9 @@ if not r.ImGui_GetBuiltinPath then
   r.ShowMessageBox(IMGUI_HELP, NAME, 0)
   return
 end
-package.path = r.ImGui_GetBuiltinPath() .. '/?.lua'
-local imgui_ok, ImGui = pcall(function() return require('imgui')('0.10') end)
+local script_dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local UI = dofile(script_dir .. '../Lib/DM_UI.lua')
+local imgui_ok, ImGui = pcall(UI.imgui, '0.10')
 if not imgui_ok then
   r.ShowMessageBox(IMGUI_HELP, NAME, 0)
   return
@@ -661,175 +662,30 @@ local function remove_envelopes(names)
 end
 
 ---------------------------------------------------------------------------
--- Theme: the look of DM-XYZ-Pad (lib/ui/theme.lua, default roles), kept in this file
--- so the script stays standalone.
+-- Theme: Lib/DM_UI, and what only this tool draws.
 ---------------------------------------------------------------------------
 
 local ctx = ImGui.CreateContext(NAME)
 
-local RADIUS_LG, RADIUS_MD, RADIUS_SM = 10.0, 7.0, 5.0
-local FONT_FAMILY, FONT_SIZE = 'Segoe UI', 12
-local HOVER_STEP, PRESS_STEP, COMBO_ARROW_STEP = 0.05, -0.05, 0.15
-
-local P = {
-  bg = 0x121317FF, surface = 0x191B20FF, raised = 0x20232AFF,
-  button = 0x282C34FF, field = 0x2E313EFF,
-  stroke = 0x2B2F37FF, stroke_strong = 0x3A3F49FF,
-  text = 0xE7E9EEFF, muted = 0x8B919CFF,
-  accent = 0x5B8CFFFF, accent_soft = 0x5B8CFF29,
-  clear = 0x00000000, white = 0xFFFFFFFF,
-}
-
-local function shade(c, k)
-  local out = c & 0xFF
-  if k > 0 then out = math.floor(out + (255 - out) * k + 0.5) end
-  for shift = 8, 24, 8 do
-    local v = (c >> shift) & 0xFF
-    v = k >= 0 and v + (255 - v) * k or v * (1 + k)
-    out = out | (math.floor(v + 0.5) << shift)
-  end
-  return out
-end
-local function hover_of(c) return shade(c, HOVER_STEP) end
-local function active_of(c) return shade(c, PRESS_STEP) end
-local function with_alpha(c, a) return (c & 0xFFFFFF00) | a end
-
--- A translucent colour laid over an opaque one, made opaque.
-local function over(c, under)
-  local a = (c & 0xFF) / 255
-  local out = 0xFF
-  for shift = 8, 24, 8 do
-    local f, u = (c >> shift) & 0xFF, (under >> shift) & 0xFF
-    out = out | (math.floor(u + (f - u) * a + 0.5) << shift)
-  end
-  return out
-end
-
--- The ImGui module raises on a name the installed build lacks.
-local function sym(name)
-  local ok, value = pcall(function() return ImGui[name] end)
-  if ok then return value end
-  return nil
-end
-
-local COLOURS = {
-  { 'Col_WindowBg',          P.bg },
-  { 'Col_ChildBg',           P.surface },
-  { 'Col_PopupBg',           P.raised },
-  { 'Col_Border',            P.stroke },
-  { 'Col_Separator',         P.stroke },
-  { 'Col_Text',              P.text },
-  { 'Col_TextDisabled',      P.muted },
-  { 'Col_FrameBg',           P.field },
-  { 'Col_FrameBgHovered',    hover_of(P.field) },
-  { 'Col_FrameBgActive',     active_of(P.field) },
-  { 'Col_TitleBg',           P.bg },
-  { 'Col_TitleBgActive',     P.surface },
-  { 'Col_TitleBgCollapsed',  P.bg },
-  { 'Col_Button',            P.button },
-  { 'Col_ButtonHovered',     hover_of(P.button) },
-  { 'Col_ButtonActive',      active_of(P.button) },
-  { 'Col_Header',            P.raised },
-  { 'Col_HeaderHovered',     hover_of(P.raised) },
-  { 'Col_HeaderActive',      active_of(P.raised) },
-  { 'Col_CheckMark',         P.accent },
-  { 'Col_SliderGrab',        P.accent },
-  { 'Col_SliderGrabActive',  active_of(P.accent) },
-  { 'Col_Tab',               P.surface },
-  { 'Col_TabHovered',        hover_of(P.surface) },
-  { 'Col_TabSelected',       P.raised },
-  { 'Col_ScrollbarBg',       P.clear },
-  { 'Col_ScrollbarGrab',     P.stroke_strong },
-  { 'Col_ScrollbarGrabHovered', hover_of(P.stroke_strong) },
-  { 'Col_ScrollbarGrabActive',  active_of(P.stroke_strong) },
-  { 'Col_ResizeGrip',        with_alpha(P.stroke, 0x40) },
-  { 'Col_ResizeGripHovered', hover_of(with_alpha(P.stroke, 0x40)) },
-  { 'Col_ResizeGripActive',  active_of(with_alpha(P.stroke, 0x40)) },
-  { 'Col_SeparatorHovered',  hover_of(P.stroke) },
-  { 'Col_SeparatorActive',   active_of(P.stroke) },
-}
-
-local STYLE_VARS = {
-  { 'StyleVar_WindowRounding',    { RADIUS_LG } },
-  { 'StyleVar_ChildRounding',     { RADIUS_LG } },
-  { 'StyleVar_PopupRounding',     { RADIUS_LG } },
-  { 'StyleVar_FrameRounding',     { RADIUS_MD } },
-  { 'StyleVar_GrabRounding',      { RADIUS_SM } },
-  { 'StyleVar_ScrollbarRounding', { RADIUS_SM } },
-  { 'StyleVar_WindowPadding',     { 10.0, 10.0 } },
-  { 'StyleVar_FrameBorderSize',   { 0.0 } },
-}
-
-local function push_lists(colour_list, var_list)
-  local colours, vars = 0, 0
-  for _, one in ipairs(colour_list) do
-    local id = sym(one[1])
-    if id ~= nil then
-      ImGui.PushStyleColor(ctx, id, one[2])
-      colours = colours + 1
-    end
-  end
-  for _, one in ipairs(var_list) do
-    local id, v = sym(one[1]), one[2]
-    if id ~= nil then
-      if #v == 2 then
-        ImGui.PushStyleVar(ctx, id, v[1], v[2])
-      else
-        ImGui.PushStyleVar(ctx, id, v[1])
-      end
-      vars = vars + 1
-    end
-  end
-  return colours, vars
-end
-
-local function pop_lists(colours, vars)
-  if vars > 0 then ImGui.PopStyleVar(ctx, vars) end
-  if colours > 0 then ImGui.PopStyleColor(ctx, colours) end
-end
-
-local function fill_colours(fill)
-  return {
-    { 'Col_Button',        fill },
-    { 'Col_ButtonHovered', hover_of(fill) },
-    { 'Col_ButtonActive',  active_of(fill) },
-  }
-end
-
--- The default button: its fill and a discreet edge.
-local BUTTON_EDGE_COLOURS = { { 'Col_Border', P.stroke } }
-local BUTTON_EDGE_VARS = { { 'StyleVar_FrameBorderSize', { 1.0 } } }
-
-local function solid_button(label, w, h)
-  local colours, vars = push_lists(BUTTON_EDGE_COLOURS, BUTTON_EDGE_VARS)
-  local clicked = ImGui.Button(ctx, label, w, h)
-  pop_lists(colours, vars)
-  return clicked
-end
-
--- The one action a panel leads with: the full accent.
-local PRIMARY_COLOURS = fill_colours(P.accent)
-PRIMARY_COLOURS[#PRIMARY_COLOURS + 1] = { 'Col_Text', P.white }
-
-local function primary_button(label, w, h)
-  local colours = push_lists(PRIMARY_COLOURS, {})
-  local clicked = ImGui.Button(ctx, label, w, h)
-  pop_lists(colours, 0)
-  return clicked
-end
+local P, sym, push_lists = UI.P, UI.sym, UI.push
+local function pop_lists(colours) UI.pop(ctx, colours, 0) end
+local function solid_button(label, w, h) return ImGui.Button(ctx, label, w, h) end
+local function primary_button(label, w, h) return UI.primary_button(ctx, label, w, h) end
+local function rule() UI.rule(ctx) end
+local function section(title) UI.section(ctx, title) end
 
 -- A region of its own: its fill, the window's padding inside and a faint edge around it.
 local function panel(id, w, h, bg, draw_content)
   local x, y = ImGui.GetCursorScreenPos(ctx)
-  local colours = push_lists({ { 'Col_ChildBg', bg } }, {})
+  local colours = push_lists(ctx, { { 'Col_ChildBg', bg } })
   local shown = ImGui.BeginChild(ctx, id, w, h, sym('ChildFlags_AlwaysUseWindowPadding') or 0)
-  pop_lists(colours, 0)
+  pop_lists(colours)
   if shown then
     draw_content()
     ImGui.EndChild(ctx)
   end
   ImGui.DrawList_AddRect(ImGui.GetWindowDrawList(ctx), x, y, x + w, y + h,
-    with_alpha(P.text, 0x30), RADIUS_LG, 0, 1.0)
+    UI.with_alpha(P.text, 0x30), UI.RADIUS_LG, 0, 1.0)
 end
 
 -- A row of the list: the shown envelope in the accent's tint, the others selected a step lighter.
@@ -837,26 +693,9 @@ local function row_colours(fill)
   return {
     { 'Col_Header',        fill },
     { 'Col_HeaderHovered', fill },
-    { 'Col_HeaderActive',  active_of(fill) },
+    { 'Col_HeaderActive',  UI.active_of(fill) },
   }
 end
-local ROW_SELECTED_COLOURS = row_colours(P.button)
-local ROW_PRIMARY_COLOURS = row_colours(over(P.accent_soft, P.surface))
-
-local function rule()
-  local width = ImGui.GetContentRegionAvail(ctx)
-  local x, y = ImGui.GetCursorScreenPos(ctx)
-  ImGui.DrawList_AddLine(ImGui.GetWindowDrawList(ctx), x, y, x + width, y, with_alpha(P.text, 0x30), 1.0)
-  ImGui.Dummy(ctx, width, 4)
-end
-
-local function section(title)
-  ImGui.TextDisabled(ctx, title:upper())
-  rule()
-end
-
-local font = ImGui.CreateFont(FONT_FAMILY, 0)
-ImGui.Attach(ctx, font)
 
 ---------------------------------------------------------------------------
 -- UI
@@ -940,11 +779,11 @@ local function draw_row_label(name, names)
   local selected = selection[name] == true
   local colours = 0
   if selected then
-    colours = push_lists(name == primary and ROW_PRIMARY_COLOURS or ROW_SELECTED_COLOURS, {})
+    colours = push_lists(ctx, row_colours(name == primary and UI.over(P.accent_soft, P.surface) or P.button))
   end
   ImGui.AlignTextToFramePadding(ctx)
   local clicked = ImGui.Selectable(ctx, name .. '##row', selected)
-  pop_lists(colours, 0)
+  pop_lists(colours)
   if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, name) end
   if clicked then click_row(name, names) end
 end
@@ -1050,26 +889,12 @@ local function toggle(s, label, key)
   end
 end
 
--- The combo of DM-XYZ-Pad: its arrow's box a step lighter than its body, and only
--- that box answers the mouse. `items` is 0-indexed through the stored value.
+-- A combo; `items` is 0-indexed through the stored value.
 local function combo(s, label, key, items)
   row_label(label, key)
-  local width = ImGui.GetContentRegionAvail(ctx)
-  local x, y = ImGui.GetCursorScreenPos(ctx)
-  local box = ImGui.GetFrameHeight(ctx)
-  local mx, my = ImGui.GetMousePos(ctx)
-  local on_arrow = mx >= x + width - box and mx < x + width and my >= y and my < y + box
-
-  local arrow = shade(P.field, COMBO_ARROW_STEP)
-  local colours = push_lists({
-    { 'Col_FrameBgHovered', P.field },
-    { 'Col_Button',         arrow },
-    { 'Col_ButtonHovered',  on_arrow and hover_of(arrow) or arrow },
-  }, {})
-  ImGui.SetNextItemWidth(ctx, width)
+  ImGui.SetNextItemWidth(ctx, (ImGui.GetContentRegionAvail(ctx)))
   local current = math.floor(s[key])
   local listing = ImGui.BeginCombo(ctx, '##combo_' .. key, items[current + 1] or '')
-  pop_lists(colours, 0)
 
   if listing then
     for i, item in ipairs(items) do
@@ -1208,9 +1033,6 @@ local function draw()
 end
 
 local function loop()
-  local colours, vars = push_lists(COLOURS, STYLE_VARS)
-  ImGui.PushFont(ctx, font, FONT_SIZE)
-
   ImGui.SetNextWindowSize(ctx, 580, 440, ImGui.Cond_FirstUseEver)
   local visible, open = ImGui.Begin(ctx, NAME, true)
   if visible then
@@ -1218,8 +1040,6 @@ local function loop()
     ImGui.End(ctx)
   end
 
-  ImGui.PopFont(ctx)
-  pop_lists(colours, vars)
   if open then r.defer(loop) end
 end
 

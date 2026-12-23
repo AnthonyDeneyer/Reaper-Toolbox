@@ -27,8 +27,9 @@ if not r.ImGui_GetBuiltinPath then
   r.ShowMessageBox(IMGUI_HELP, NAME, 0)
   return
 end
-package.path = r.ImGui_GetBuiltinPath() .. '/?.lua'
-local imgui_ok, ImGui = pcall(function() return require('imgui')('0.10') end)
+local script_dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local UI = dofile(script_dir .. '../Lib/DM_UI.lua')
+local imgui_ok, ImGui = pcall(UI.imgui, '0.10')
 if not imgui_ok then
   r.ShowMessageBox(IMGUI_HELP, NAME, 0)
   return

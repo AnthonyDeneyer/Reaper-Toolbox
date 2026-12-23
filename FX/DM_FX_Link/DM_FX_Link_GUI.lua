@@ -6,6 +6,9 @@
 
 local GUI = {}
 
+local script_path = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local reaper = dofile(script_path .. '../../Lib/DM_UI.lua').wrap_reaper(reaper)
+
 local COL_ACCENT = 0x66AAFFFF   -- master instance
 local COL_OK     = 0x66DD88FF
 local COL_ERR    = 0xFF6666FF
@@ -780,11 +783,9 @@ function GUI.Draw(ctx, Core, ui)
     -- take FX labels carry track, take name and position, hence the width
     reaper.ImGui_SetNextWindowSize(ctx, 620, 640, reaper.ImGui_Cond_FirstUseEver())
 
-    reaper.ImGui_PushStyleVar(ctx, reaper.ImGui_StyleVar_WindowPadding(), 14, 12)
     reaper.ImGui_PushStyleVar(ctx, reaper.ImGui_StyleVar_FramePadding(), 7, 5)
     reaper.ImGui_PushStyleVar(ctx, reaper.ImGui_StyleVar_ItemSpacing(), 8, 8)
     reaper.ImGui_PushStyleVar(ctx, reaper.ImGui_StyleVar_CellPadding(), 6, 5)
-    reaper.ImGui_PushStyleVar(ctx, reaper.ImGui_StyleVar_FrameRounding(), 4)
 
     local visible, open = reaper.ImGui_Begin(ctx, "DM FX Link", true,
                                              reaper.ImGui_WindowFlags_MenuBar())
@@ -839,7 +840,7 @@ function GUI.Draw(ctx, Core, ui)
         reaper.ImGui_End(ctx)
     end
 
-    reaper.ImGui_PopStyleVar(ctx, 5)
+    reaper.ImGui_PopStyleVar(ctx, 3)
 
     return open
 end

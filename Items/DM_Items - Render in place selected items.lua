@@ -24,8 +24,9 @@ if not r.ImGui_GetBuiltinPath then
   r.MB('This script needs ReaImGui 0.10 or later.\nInstall it with ReaPack (ReaTeam Extensions).', TITLE, 0)
   return
 end
-package.path = r.ImGui_GetBuiltinPath() .. '/?.lua;' .. package.path
-local ImGui = require 'imgui' '0.10'
+local script_dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local UI = dofile(script_dir .. '../Lib/DM_UI.lua')
+local ImGui = UI.imgui('0.10')
 
 ---------------------------------------------------------------------------
 -- Settings
@@ -135,130 +136,12 @@ local function render_selected(preroll, tail)
 end
 
 ---------------------------------------------------------------------------
--- Theme -- DM-XYZ-Pad's (lib/ui/theme.lua), its roles read from its theme.txt
+-- Look: Lib/DM_UI
 ---------------------------------------------------------------------------
-local roles = {
-  bg = 0x121317FF, surface = 0x191B20FF, raised = 0x20232AFF, button = 0x282C34FF,
-  field = 0x2E313EFF, stroke = 0x2B2F37FF, stroke_strong = 0x3A3F49FF,
-  text = 0xE7E9EEFF, muted = 0x8B919CFF, faint = 0x5D636EFF,
-  accent = 0x5B8CFFFF, accent_soft = 0x5B8CFF29,
-  hover = 0.05, press = -0.05,
-}
-
-do
-  local f = io.open(r.GetResourcePath() .. '/DM-XYZ-Pad/theme.txt', 'r')
-  if f then
-    for line in f:lines() do
-      local k, v = line:gsub('^\239\187\191', ''):match('^%s*([%w_]+)%s*=%s*(%S+)')
-      if k and roles[k] ~= nil then
-        if k == 'hover' or k == 'press' then
-          roles[k] = tonumber(v) or roles[k]
-        elseif v:match('^%x%x%x%x%x%x%x%x$') then
-          roles[k] = tonumber(v, 16)
-        end
-      end
-    end
-    f:close()
-  end
-end
-
-local function shade(c, k)
-  local out = c & 0xFF
-  if k > 0 then out = math.floor(out + (255 - out) * k + 0.5) end
-  for shift = 8, 24, 8 do
-    local v = (c >> shift) & 0xFF
-    v = k >= 0 and v + (255 - v) * k or v * (1 + k)
-    out = out | (math.floor(v + 0.5) << shift)
-  end
-  return out
-end
-local function hover_of(c) return shade(c, roles.hover) end
-local function active_of(c) return shade(c, roles.press) end
-
-local RADIUS_LG, RADIUS_MD, RADIUS_SM = 10.0, 7.0, 5.0
-local FONT_SIZE = 12
-
-local COLOURS = {
-  { ImGui.Col_WindowBg,         roles.bg },
-  { ImGui.Col_ChildBg,          roles.raised },
-  { ImGui.Col_PopupBg,          roles.raised },
-  { ImGui.Col_Border,           roles.stroke },
-  { ImGui.Col_Separator,        roles.stroke },
-  { ImGui.Col_Text,             roles.text },
-  { ImGui.Col_TextDisabled,     roles.muted },
-  { ImGui.Col_FrameBg,          roles.field },
-  { ImGui.Col_FrameBgHovered,   hover_of(roles.field) },
-  { ImGui.Col_FrameBgActive,    active_of(roles.field) },
-  { ImGui.Col_TitleBg,          roles.bg },
-  { ImGui.Col_TitleBgActive,    roles.surface },
-  { ImGui.Col_TitleBgCollapsed, roles.bg },
-  { ImGui.Col_Button,           roles.button },
-  { ImGui.Col_ButtonHovered,    hover_of(roles.button) },
-  { ImGui.Col_ButtonActive,     active_of(roles.button) },
-  { ImGui.Col_CheckMark,        roles.accent },
-  { ImGui.Col_SliderGrab,       roles.accent },
-  { ImGui.Col_SliderGrabActive, active_of(roles.accent) },
-}
-
-local STYLE_VARS = {
-  { ImGui.StyleVar_WindowRounding,  RADIUS_LG },
-  { ImGui.StyleVar_ChildRounding,   RADIUS_LG },
-  { ImGui.StyleVar_PopupRounding,   RADIUS_LG },
-  { ImGui.StyleVar_FrameRounding,   RADIUS_MD },
-  { ImGui.StyleVar_GrabRounding,    RADIUS_SM },
-  { ImGui.StyleVar_WindowPadding,   10.0, 10.0 },
-  { ImGui.StyleVar_FrameBorderSize, 0.0 },
-}
-
 local ctx = ImGui.CreateContext(TITLE)
-local font = ImGui.CreateFont('Segoe UI', 0)
-if font then ImGui.Attach(ctx, font) end
-
-local function push_theme()
-  for _, c in ipairs(COLOURS) do ImGui.PushStyleColor(ctx, c[1], c[2]) end
-  for _, v in ipairs(STYLE_VARS) do
-    if v[3] then ImGui.PushStyleVar(ctx, v[1], v[2], v[3]) else ImGui.PushStyleVar(ctx, v[1], v[2]) end
-  end
-  if font then ImGui.PushFont(ctx, font, FONT_SIZE) end
-end
-
-local function pop_theme()
-  if font then ImGui.PopFont(ctx) end
-  ImGui.PopStyleVar(ctx, #STYLE_VARS)
-  ImGui.PopStyleColor(ctx, #COLOURS)
-end
-
----------------------------------------------------------------------------
--- Widgets -- as DM-XYZ-Pad's ui/widgets.lua draws them
----------------------------------------------------------------------------
-local function rule(width)
-  local x, y = ImGui.GetCursorScreenPos(ctx)
-  ImGui.DrawList_AddLine(ImGui.GetWindowDrawList(ctx), x, y, x + width, y,
-                         roles.text & 0xFFFFFF30, 1.0)
-  ImGui.Dummy(ctx, width, 4)
-end
-
-local function section(title, width)
-  ImGui.TextDisabled(ctx, title:upper())
-  rule(width)
-end
-
-local function help(text)
-  if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then ImGui.SetTooltip(ctx, text) end
-end
-
--- The inspector's surface: a region a step lighter, padded, with a faint edge.
-local function panel(id, width, fn)
-  local x, y = ImGui.GetCursorScreenPos(ctx)
-  local flags = ImGui.ChildFlags_AlwaysUseWindowPadding | ImGui.ChildFlags_AutoResizeY
-  if ImGui.BeginChild(ctx, id, width, 0, flags) then
-    fn(ImGui.GetContentRegionAvail(ctx))
-    ImGui.EndChild(ctx)
-  end
-  local _, h = ImGui.GetItemRectSize(ctx)
-  ImGui.DrawList_AddRect(ImGui.GetWindowDrawList(ctx), x, y, x + width, y + h,
-                         roles.text & 0xFFFFFF30, RADIUS_LG, 0, 1.0)
-end
+local function section(title, width) UI.section(ctx, title, width) end
+local function help(text) UI.help(ctx, text) end
+local function panel(id, width, fn) UI.panel(ctx, id, width, 0, fn) end
 
 -- A labelled slider row: the label in the muted text, the slider after it.
 local LABEL_W = 70
@@ -271,17 +154,6 @@ local function slider_row(label, id, value, lo, hi, fmt, width, tip)
   local changed, v = ImGui.SliderDouble(ctx, id, value, lo, hi, fmt)
   if tip then help(tip) end
   return changed, math.max(0, v)
-end
-
--- The primary button: the accent, white text, its hover and press derived.
-local function primary_button(label, w, h)
-  ImGui.PushStyleColor(ctx, ImGui.Col_Button, roles.accent)
-  ImGui.PushStyleColor(ctx, ImGui.Col_ButtonHovered, hover_of(roles.accent))
-  ImGui.PushStyleColor(ctx, ImGui.Col_ButtonActive, active_of(roles.accent))
-  ImGui.PushStyleColor(ctx, ImGui.Col_Text, 0xFFFFFFFF)
-  local clicked = ImGui.Button(ctx, label, w, h)
-  ImGui.PopStyleColor(ctx, 4)
-  return clicked
 end
 
 ---------------------------------------------------------------------------
@@ -331,7 +203,7 @@ local function draw()
   local label = pending > 0 and 'Rendering...'
                 or (n > 1 and string.format('Render %d items in place', n) or 'Render in place')
   ImGui.BeginDisabled(ctx, n == 0 or pending > 0)
-  local go = primary_button(label .. '##go', WIDTH, 28)
+  local go = UI.primary_button(ctx, label .. '##go', WIDTH, 28)
   ImGui.EndDisabled(ctx)
   help('Each item is glued on its own, its take FX baked in,\nand replaces the original. Enter does it too.')
 
@@ -364,7 +236,6 @@ local function loop()
     end
   end
 
-  push_theme()
   ImGui.SetNextWindowSize(ctx, WIDTH + 20, 0, ImGui.Cond_Always)
   local visible, open = ImGui.Begin(ctx, TITLE, true,
     ImGui.WindowFlags_NoCollapse | ImGui.WindowFlags_NoResize | ImGui.WindowFlags_AlwaysAutoResize
@@ -374,7 +245,6 @@ local function loop()
     escape = draw()
     ImGui.End(ctx)
   end
-  pop_theme()
 
   if open and not escape then r.defer(loop) end
 end

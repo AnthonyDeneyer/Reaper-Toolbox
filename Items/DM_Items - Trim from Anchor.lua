@@ -15,7 +15,7 @@
 --   With "Live" on, the items follow the drag and one undo point is made on
 --   release; otherwise "Apply" does it.
 --
---   Look and feel: the DM-XYZ-Pad's theme (palette, Segoe UI, radii).
+--   Look and feel: the DM-XYZ-Pad's theme (Lib/DM_UI.lua).
 
 local TITLE   = 'Trim from Anchor'
 local VERSION = '0.2.0'
@@ -44,8 +44,9 @@ if not reaper.ImGui_GetBuiltinPath then
     TITLE, 0)
   return
 end
-package.path = reaper.ImGui_GetBuiltinPath() .. '/?.lua;' .. package.path
-local ok_imgui, ImGui = pcall(function() return require('imgui')(IMGUI_API) end)
+local script_dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
+local UI = dofile(script_dir .. '../Lib/DM_UI.lua')
+local ok_imgui, ImGui = pcall(UI.imgui, IMGUI_API)
 if not ok_imgui then
   reaper.MB('ReaImGui refused to load (API ' .. IMGUI_API .. '):\n\n' .. tostring(ImGui), TITLE, 0)
   return
@@ -58,128 +59,13 @@ local function has(name)
 end
 
 -- ---------------------------------------------------------------------------
--- Theme -- the DM-XYZ-Pad's defaults (core/palette, ui/theme)
+-- Theme -- Lib/DM_UI, with this tool's spacings
 -- ---------------------------------------------------------------------------
 
-local P = {
-  bg            = 0x121317FF,
-  surface       = 0x191B20FF,
-  raised        = 0x20232AFF,
-  button        = 0x282C34FF,
-  field         = 0x2E313EFF,
-  stroke        = 0x2B2F37FF,
-  stroke_strong = 0x3A3F49FF,
-  text          = 0xE7E9EEFF,
-  muted         = 0x8B919CFF,
-  faint         = 0x5D636EFF,
-  accent        = 0x5B8CFFFF,
-  accent_soft   = 0x5B8CFF29,
-}
-local HOVER_STEP, ACTIVE_STEP = 0.05, -0.05
-local RADIUS_LG, RADIUS_MD, RADIUS_SM = 10.0, 7.0, 5.0
-local FONT_FAMILY, FONT_SIZE = 'Segoe UI', 12
-
-local function with_alpha(c, a) return (c & 0xFFFFFF00) | (a & 0xFF) end
-
--- Toward white (k > 0) or black (k < 0); a translucent colour also gains
--- alpha when lightened (ui/theme's `shade`).
-local function shade(c, k)
-  local out = c & 0xFF
-  if k > 0 then out = math.floor(out + (255 - out) * k + 0.5) end
-  for shift = 8, 24, 8 do
-    local v = (c >> shift) & 0xFF
-    v = k >= 0 and v + (255 - v) * k or v * (1 + k)
-    out = out | (math.floor(v + 0.5) << shift)
-  end
-  return out
-end
-local function hover_of(c)  return shade(c, HOVER_STEP)  end
-local function active_of(c) return shade(c, ACTIVE_STEP) end
-
-local COLOURS = {
-  { 'Col_WindowBg',          P.bg },
-  { 'Col_ChildBg',           P.surface },
-  { 'Col_PopupBg',           P.raised },
-  { 'Col_Border',            P.stroke },
-  { 'Col_Separator',         P.stroke },
-  { 'Col_Text',              P.text },
-  { 'Col_TextDisabled',      P.muted },
-  { 'Col_FrameBg',           P.field },
-  { 'Col_FrameBgHovered',    hover_of(P.field) },
-  { 'Col_FrameBgActive',     active_of(P.field) },
-  { 'Col_TitleBg',           P.bg },
-  { 'Col_TitleBgActive',     P.surface },
-  { 'Col_TitleBgCollapsed',  P.bg },
-  { 'Col_Button',            P.button },
-  { 'Col_ButtonHovered',     hover_of(P.button) },
-  { 'Col_ButtonActive',      active_of(P.button) },
-  { 'Col_Header',            P.raised },
-  { 'Col_HeaderHovered',     hover_of(P.raised) },
-  { 'Col_HeaderActive',      active_of(P.raised) },
-  { 'Col_CheckMark',         P.accent },
-  { 'Col_SliderGrab',        P.accent },
-  { 'Col_SliderGrabActive',  active_of(P.accent) },
-  { 'Col_ScrollbarBg',       0x00000000 },
-  { 'Col_ScrollbarGrab',     P.stroke_strong },
-  { 'Col_ResizeGrip',        with_alpha(P.stroke, 0x40) },
-  { 'Col_ResizeGripHovered', hover_of(with_alpha(P.stroke, 0x40)) },
-  { 'Col_ResizeGripActive',  active_of(with_alpha(P.stroke, 0x40)) },
-}
-
-local STYLE_VARS = {
-  { 'StyleVar_WindowRounding',    { RADIUS_LG } },
-  { 'StyleVar_ChildRounding',     { RADIUS_LG } },
-  { 'StyleVar_PopupRounding',     { RADIUS_LG } },
-  { 'StyleVar_FrameRounding',     { RADIUS_MD } },
-  { 'StyleVar_GrabRounding',      { RADIUS_SM } },
-  { 'StyleVar_WindowPadding',     { 12.0, 12.0 } },
-  { 'StyleVar_ItemSpacing',       { 8.0, 8.0 } },
-  { 'StyleVar_FrameBorderSize',   { 0.0 } },
-}
-
-local function push_lists(ctx, colour_list, var_list)
-  local nc, nv = 0, 0
-  for _, one in ipairs(colour_list) do
-    if has(one[1]) then ImGui.PushStyleColor(ctx, ImGui[one[1]], one[2]); nc = nc + 1 end
-  end
-  for _, one in ipairs(var_list) do
-    if has(one[1]) then
-      local v = one[2]
-      if #v == 2 then ImGui.PushStyleVar(ctx, ImGui[one[1]], v[1], v[2])
-      else ImGui.PushStyleVar(ctx, ImGui[one[1]], v[1]) end
-      nv = nv + 1
-    end
-  end
-  return nc, nv
-end
-
-local function pop_lists(ctx, nc, nv)
-  if nv > 0 then ImGui.PopStyleVar(ctx, nv) end
-  if nc > 0 then ImGui.PopStyleColor(ctx, nc) end
-end
-
--- A button in the theme's look: the Button role and a discreet edge
--- (ReaAnimViewer's `SolidButton`, ui/widgets' `button`).
-local function solid_button(ctx, label, w, h)
-  local nc, nv = push_lists(ctx, { { 'Col_Border', P.stroke } },
-                                 { { 'StyleVar_FrameBorderSize', { 1.0 } } })
-  local clicked = ImGui.Button(ctx, label, w or 0, h or 0)
-  pop_lists(ctx, nc, nv)
-  return clicked
-end
-
--- The accent's full button (the `Load` of the preset window).
-local function primary_button(ctx, label, w, h)
-  local nc = push_lists(ctx, {
-    { 'Col_Button',        P.accent },
-    { 'Col_ButtonHovered', hover_of(P.accent) },
-    { 'Col_ButtonActive',  active_of(P.accent) },
-    { 'Col_Text',          0xFFFFFFFF },
-  }, {})
-  local clicked = ImGui.Button(ctx, label, w or 0, h or 0)
-  pop_lists(ctx, nc, 0)
-  return clicked
-end
+UI.style({ { 'StyleVar_WindowPadding', 12.0, 12.0 }, { 'StyleVar_ItemSpacing', 8.0, 8.0 } })
+local P, with_alpha = UI.P, UI.with_alpha
+local RADIUS_LG, RADIUS_SM = UI.RADIUS_LG, UI.RADIUS_SM
+local solid_button, primary_button = ImGui.Button, UI.primary_button
 
 local function tooltip(ctx, text)
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayNormal) then
@@ -384,11 +270,6 @@ end
 -- ---------------------------------------------------------------------------
 
 local ctx = ImGui.CreateContext(TITLE)
-local font = nil
-if has('CreateFont') and has('Attach') and has('PushFont') and has('PopFont') then
-  font = ImGui.CreateFont(FONT_FAMILY, 0)
-  if font then ImGui.Attach(ctx, font) end
-end
 
 local function fmt_ms(ms)
   if ms >= 1000 then return string.format('%.3f s', ms / 1000) end
@@ -567,10 +448,6 @@ local function frame()
 end
 
 local function loop()
-  local nf = 0
-  if font then ImGui.PushFont(ctx, font, FONT_SIZE); nf = 1 end
-  local nc, nv = push_lists(ctx, COLOURS, STYLE_VARS)
-
   ImGui.SetNextWindowSize(ctx, 380, 370, ImGui.Cond_FirstUseEver)
   if has('SetNextWindowSizeConstraints') then
     ImGui.SetNextWindowSizeConstraints(ctx, 320, 340, 900, 600)
@@ -584,11 +461,8 @@ local function loop()
        and ImGui.IsKeyPressed(ctx, ImGui.Key_Escape) then
       open = false
     end
+    ImGui.End(ctx)
   end
-  ImGui.End(ctx)
-
-  pop_lists(ctx, nc, nv)
-  if nf > 0 then ImGui.PopFont(ctx) end
 
   if open then reaper.defer(loop) end
 end

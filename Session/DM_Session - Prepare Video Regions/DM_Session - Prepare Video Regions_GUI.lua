@@ -4,6 +4,9 @@
 
 local GUI = {}
 
+local script_path = debug.getinfo(1, "S").source:match("^@?(.*[\\/])")
+local reaper = dofile(script_path .. "../../Lib/DM_UI.lua").wrap_reaper(reaper)
+
 -- Drag-drop constants
 local DROP_LINE_COLOR = 0xFFFFFFFF  -- White insertion line
 local PAYLOAD_TYPE = "PREPARE_REGIONS_ITEM"

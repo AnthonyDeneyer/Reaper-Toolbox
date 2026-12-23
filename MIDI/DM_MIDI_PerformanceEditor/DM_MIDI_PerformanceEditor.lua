@@ -233,151 +233,31 @@ if not reaper.ImGui_GetBuiltinPath then
   reaper.ShowMessageBox('Ce script requiert ReaImGui 0.10+ (via ReaPack).', SCRIPT_NAME, 0)
   return
 end
-package.path = reaper.ImGui_GetBuiltinPath() .. '/?.lua;' .. package.path
-local ImGui = require 'imgui' '0.10'
+local UI = dofile(debug.getinfo(1, 'S').source:match('^@?(.*[\\/])') .. '../../Lib/DM_UI.lua')
+local ImGui = UI.imgui('0.10')
 
--- Le shim lève une erreur sur un nom absent : on demande poliment.
-local function sym(name)
-  local ok, v = pcall(function() return ImGui[name] end)
-  if ok then return v end
-  return nil
-end
+local sym = UI.sym   -- nil pour un nom absent de cette version
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 
 ----------------------------------------------------------------------------
--- Thème (repris de DM-XYZ-Pad : lib/core/palette.lua + lib/ui/theme.lua)
+-- Thème : Lib/DM_UI (le look et le theme.txt du XYZ-Pad)
 ----------------------------------------------------------------------------
 
-local ROLES = {
-  hue = 0,
-  bg = 0x121317FF, surface = 0x191B20FF, raised = 0x20232AFF,
-  button = 0x282C34FF, field = 0x2E313EFF, stroke = 0x2B2F37FF,
-  stroke_strong = 0x3A3F49FF, selected_row = 0x282C34FF,
-  text = 0xE7E9EEFF, muted = 0x8B919CFF, faint = 0x5D636EFF,
-  accent = 0x5B8CFFFF, accent_soft = 0x5B8CFF29,
-  hover = 0.05, press = -0.05,
-}
-
--- Le thème que l'utilisateur a réglé dans le XYZ-Pad, s'il existe.
-do
-  local f = io.open(reaper.GetResourcePath() .. '/DM-XYZ-Pad/theme.txt', 'r')
-  if f then
-    for line in f:lines() do
-      local k, v = line:match('^%s*([%w_]+)%s*=%s*(%S+)')
-      if k and ROLES[k] ~= nil then
-        if k == 'hue' or k == 'hover' or k == 'press' then
-          ROLES[k] = tonumber(v) or ROLES[k]
-        elseif v:match('^%x%x%x%x%x%x%x%x$') then
-          ROLES[k] = tonumber(v, 16)
-        end
-      end
-    end
-    f:close()
-  end
-end
-
-local function with_alpha(c, a) return (c & 0xFFFFFF00) | (a & 0xFF) end
-
-local function shade(c, k)
-  local out = c & 0xFF
-  if k > 0 then out = math.floor(out + (255 - out) * k + 0.5) end
-  for shift = 8, 24, 8 do
-    local v = (c >> shift) & 0xFF
-    v = k >= 0 and v + (255 - v) * k or v * (1 + k)
-    out = out | (math.floor(v + 0.5) << shift)
-  end
-  return out
-end
-
--- Une couleur translucide posée sur une autre, rendue opaque.
-local function over(c, under)
-  local a = (c & 0xFF) / 255
-  local out = 0xFF
-  for shift = 8, 24, 8 do
-    local f, u = (c >> shift) & 0xFF, (under >> shift) & 0xFF
-    out = out | (math.floor(u + (f - u) * a + 0.5) << shift)
-  end
-  return out
-end
-
--- Rotation de teinte (saturation, valeur, alpha gardés), comme le XYZ-Pad.
-local function rotate(c, deg)
-  local r, g, b = (c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF
-  local max, min = math.max(r, g, b), math.min(r, g, b)
-  if (deg or 0) % 360 == 0 or max == min then return c end
-  local d = max - min
-  local h
-  if max == r then h = 60 * (((g - b) / d) % 6)
-  elseif max == g then h = 60 * ((b - r) / d + 2)
-  else h = 60 * ((r - g) / d + 4) end
-  h = (h + deg) % 360
-  local x = min + d * (1 - math.abs((h / 60) % 2 - 1))
-  if h < 60 then r, g, b = max, x, min
-  elseif h < 120 then r, g, b = x, max, min
-  elseif h < 180 then r, g, b = min, max, x
-  elseif h < 240 then r, g, b = min, x, max
-  elseif h < 300 then r, g, b = x, min, max
-  else r, g, b = max, min, x end
-  local function byte(v) return clamp(math.floor(v + 0.5), 0, 255) end
-  return (byte(r) << 24) | (byte(g) << 16) | (byte(b) << 8) | (c & 0xFF)
-end
-
-local P = {}
-for k, v in pairs(ROLES) do
-  if k ~= 'hue' and k ~= 'hover' and k ~= 'press' then P[k] = rotate(v, ROLES.hue) end
-end
-local function hover_of(c) return shade(c, ROLES.hover) end
-local function active_of(c) return shade(c, ROLES.press) end
-
-local COLOURS = {
-  { 'Col_WindowBg',          P.bg },
-  { 'Col_ChildBg',           P.surface },
-  { 'Col_PopupBg',           P.raised },
-  { 'Col_Border',            P.stroke },
-  { 'Col_Separator',         P.stroke },
-  { 'Col_Text',              P.text },
-  { 'Col_TextDisabled',      P.muted },
-  { 'Col_FrameBg',           P.field },
-  { 'Col_FrameBgHovered',    hover_of(P.field) },
-  { 'Col_FrameBgActive',     active_of(P.field) },
-  { 'Col_TitleBg',           P.bg },
-  { 'Col_TitleBgActive',     P.surface },
-  { 'Col_TitleBgCollapsed',  P.bg },
-  { 'Col_Button',            P.button },
-  { 'Col_ButtonHovered',     hover_of(P.button) },
-  { 'Col_ButtonActive',      active_of(P.button) },
-  { 'Col_Header',            P.raised },
-  { 'Col_HeaderHovered',     hover_of(P.raised) },
-  { 'Col_HeaderActive',      active_of(P.raised) },
-  { 'Col_CheckMark',         P.accent },
-  { 'Col_SliderGrab',        P.accent },
-  { 'Col_SliderGrabActive',  active_of(P.accent) },
-  { 'Col_ScrollbarBg',       0x00000000 },
-  { 'Col_ScrollbarGrab',     P.stroke_strong },
-  { 'Col_ResizeGrip',        with_alpha(P.stroke, 0x40) },
-  { 'Col_ResizeGripHovered', hover_of(with_alpha(P.stroke, 0x40)) },
-  { 'Col_ResizeGripActive',  active_of(with_alpha(P.stroke, 0x40)) },
-}
-
-local STYLE_VARS = {
-  { 'StyleVar_WindowRounding',    { 10.0 } },
-  { 'StyleVar_ChildRounding',     { 10.0 } },
-  { 'StyleVar_PopupRounding',     { 10.0 } },
-  { 'StyleVar_FrameRounding',     { 7.0 } },
-  { 'StyleVar_GrabRounding',      { 5.0 } },
-  { 'StyleVar_ScrollbarRounding', { 5.0 } },
-  { 'StyleVar_WindowPadding',     { 14.0, 12.0 } },
-  { 'StyleVar_ItemSpacing',       { 8.0, 8.0 } },
-  { 'StyleVar_FrameBorderSize',   { 0.0 } },
-  { 'StyleVar_GrabMinSize',       { 14.0 } },
-}
+UI.style({
+  { 'StyleVar_WindowPadding', 14.0, 12.0 },
+  { 'StyleVar_ItemSpacing',   8.0, 8.0 },
+  { 'StyleVar_GrabMinSize',   14.0 },
+})
+local P = UI.P
+local with_alpha, hover_of, active_of = UI.with_alpha, UI.hover_of, UI.active_of
+local push_lists, pop_lists = UI.push, UI.pop
 local SPACING = 8
 
 -- Le segment engagé du XYZ-Pad : la teinte de l'accent posée sur le fond.
 -- (designer, 2026-11-21) : engagé = PLUS CLAIR que le bouton au repos,
 -- l'accent posé à ~45 % sur le bouton -- pas plus sombre que lui.
-local ENGAGED = over(with_alpha(P.accent, 0x73), P.button)
+local function engaged_fill() return UI.over(with_alpha(P.accent, 0x73), P.button) end
 local KNOB = 0xC9CED8FF
 
 -- Les couleurs des courbes du XYZ-Pad, une par channel.
@@ -387,39 +267,18 @@ local CHANNEL_COLOURS = {
 }
 local function channel_colour(chan) return CHANNEL_COLOURS[(chan % #CHANNEL_COLOURS) + 1] end
 
-local function push_lists(ctx, colours, vars)
-  local nc, nv = 0, 0
-  for _, one in ipairs(colours) do
-    local id = sym(one[1])
-    if id then ImGui.PushStyleColor(ctx, id, one[2]); nc = nc + 1 end
-  end
-  for _, one in ipairs(vars or {}) do
-    local id, v = sym(one[1]), one[2]
-    if id then
-      if #v == 2 then ImGui.PushStyleVar(ctx, id, v[1], v[2]) else ImGui.PushStyleVar(ctx, id, v[1]) end
-      nv = nv + 1
-    end
-  end
-  return nc, nv
-end
-
-local function pop_lists(ctx, nc, nv)
-  if nv > 0 then ImGui.PopStyleVar(ctx, nv) end
-  if nc > 0 then ImGui.PopStyleColor(ctx, nc) end
-end
-
 -- Le bouton "SolidButton" du XYZ-Pad : fill Button + liseré 1 px en stroke.
 -- Engagé : la teinte de l'accent, liseré gardé.
 local function solid_button(ctx, label, w, h, engaged)
-  local colours = { { 'Col_Border', P.stroke } }
+  local nc = 0
   if engaged then
-    colours[#colours + 1] = { 'Col_Button', ENGAGED }
-    colours[#colours + 1] = { 'Col_ButtonHovered', hover_of(ENGAGED) }
-    colours[#colours + 1] = { 'Col_ButtonActive', active_of(ENGAGED) }
+    local fill = engaged_fill()
+    nc = push_lists(ctx, {
+      { 'Col_Button', fill }, { 'Col_ButtonHovered', hover_of(fill) }, { 'Col_ButtonActive', active_of(fill) },
+    })
   end
-  local nc, nv = push_lists(ctx, colours, { { 'StyleVar_FrameBorderSize', { 1.0 } } })
   local pressed = ImGui.Button(ctx, label, w or 0, h or 0)
-  pop_lists(ctx, nc, nv)
+  pop_lists(ctx, nc, 0)
   return pressed
 end
 
@@ -462,20 +321,20 @@ local function segmented(ctx, id, options, current, enabled)
   ImGui.DrawList_AddRect(dl, x, y, x + total, y + h, P.stroke, 7.0)
   if not enabled then ImGui.BeginDisabled(ctx) end
   local picked = nil
-  local overlay_hover = 0xFFFFFF00 | math.floor(ROLES.hover * 255 + 0.5)
-  local overlay_press = 0x00000000 | math.floor(-ROLES.press * 255 + 0.5)
+  local overlay_hover, overlay_press = UI.overlays()
+  local engaged = engaged_fill()
   for i, o in ipairs(options) do
     ImGui.SetCursorScreenPos(ctx, x + 2 + (i - 1) * cell, y + 2)
     local on = o.key == current
     local colours = on and {
-      { 'Col_Button', ENGAGED }, { 'Col_ButtonHovered', hover_of(ENGAGED) },
-      { 'Col_ButtonActive', active_of(ENGAGED) }, { 'Col_Text', P.text },
+      { 'Col_Button', engaged }, { 'Col_ButtonHovered', hover_of(engaged) },
+      { 'Col_ButtonActive', active_of(engaged) }, { 'Col_Text', P.text },
     } or {
       { 'Col_Button', 0x00000000 }, { 'Col_ButtonHovered', overlay_hover },
       { 'Col_ButtonActive', overlay_press }, { 'Col_Text', P.muted },
     }
-    local nc, nv = push_lists(ctx, colours, { { 'StyleVar_FrameRounding', { 5.0 } }, { 'StyleVar_FrameBorderSize', { 0.0 } } })
-    if ImGui.Button(ctx, o.label .. '##' .. id .. i, cell, h - 4) and not on then picked = o.key end
+    local nc, nv = push_lists(ctx, colours, { { 'StyleVar_FrameRounding', 5.0 }, { 'StyleVar_FrameBorderSize', 0.0 } })
+    if UI.raw.Button(ctx, o.label .. '##' .. id .. i, cell, h - 4) and not on then picked = o.key end
     pop_lists(ctx, nc, nv)
     tip(ctx, o.tip)
   end
@@ -2663,11 +2522,6 @@ end)
 ----------------------------------------------------------------------------
 
 local ctx = ImGui.CreateContext(SCRIPT_NAME)
-local font = nil
-if sym('CreateFont') and sym('Attach') and sym('PushFont') then
-  local ok, f = pcall(ImGui.CreateFont, 'Segoe UI', 0)
-  if ok and f then ImGui.Attach(ctx, f); font = f end
-end
 
 local FADER_W, COL_GAP, PANEL_GAP = 58, 18, 24
 local PAD_X, PAD_Y = 12, 10
@@ -3623,7 +3477,7 @@ local function env_pattern_module(ctx, w, enabled)
   local L = snap and current_lane and snap.lane_by_key[current_lane]
   local nc, nv = push_lists(ctx,
     { { 'Col_ChildBg', P.surface }, { 'Col_Border', P.stroke } },
-    { { 'StyleVar_WindowPadding', { PATTERN_PAD_X, PATTERN_PAD_Y } }, { 'StyleVar_ChildBorderSize', { 1.0 } } })
+    { { 'StyleVar_WindowPadding', PATTERN_PAD_X, PATTERN_PAD_Y }, { 'StyleVar_ChildBorderSize', 1.0 } })
   local child_flags = (sym('ChildFlags_Borders') or sym('ChildFlags_Border') or 0)
                     | (sym('ChildFlags_AlwaysUseWindowPadding') or 0)
   local window_flags = ImGui.WindowFlags_NoScrollbar | ImGui.WindowFlags_NoScrollWithMouse
@@ -3988,7 +3842,7 @@ local function pattern_module(ctx, w, enabled)
   local any_c, any_r = false, false
   local nc, nv = push_lists(ctx,
     { { 'Col_ChildBg', P.surface }, { 'Col_Border', P.stroke } },
-    { { 'StyleVar_WindowPadding', { PATTERN_PAD_X, PATTERN_PAD_Y } }, { 'StyleVar_ChildBorderSize', { 1.0 } } })
+    { { 'StyleVar_WindowPadding', PATTERN_PAD_X, PATTERN_PAD_Y }, { 'StyleVar_ChildBorderSize', 1.0 } })
   local child_flags = (sym('ChildFlags_Borders') or sym('ChildFlags_Border') or 0)
                     | (sym('ChildFlags_AlwaysUseWindowPadding') or 0)
   local window_flags = ImGui.WindowFlags_NoScrollbar | ImGui.WindowFlags_NoScrollWithMouse
@@ -6143,10 +5997,6 @@ local function loop()
   sync()
   if ui.auto_channel then auto_channel_tick() end
 
-  local font_pushed = false
-  if font then ImGui.PushFont(ctx, font, 12); font_pushed = true end
-  local nc, nv = push_lists(ctx, COLOURS, STYLE_VARS)
-
   ImGui.SetNextWindowSize(ctx, 820, 400, ImGui.Cond_FirstUseEver)
   ImGui.SetNextWindowSizeConstraints(ctx, 560, 300, 10000, 10000)
   local flags = ImGui.WindowFlags_NoCollapse | ImGui.WindowFlags_NoScrollbar
@@ -6162,9 +6012,6 @@ local function loop()
     else pat_tab(ctx, w, h) end
     ImGui.End(ctx)
   end
-
-  pop_lists(ctx, nc, nv)
-  if font_pushed then ImGui.PopFont(ctx) end
 
   if open then reaper.defer(loop) end
 end

@@ -22,10 +22,10 @@ if not reaper.ImGui_GetBuiltinPath then
   reaper.MB("This script requires ReaImGui.\nInstall it with ReaPack: Extensions > ReaPack > Browse packages > 'ReaImGui'.", SCRIPT_NAME, 0)
   return
 end
-package.path = reaper.ImGui_GetBuiltinPath() .. '/?.lua'
-local ImGui = require 'imgui' '0.9'
-
 local script_path = debug.getinfo(1, 'S').source:match("^@?(.*[\\/])") or ""
+local UI = dofile(script_path .. "../../Lib/DM_UI.lua")
+local ImGui = UI.imgui('0.9')
+
 local SPEC_FILE   = script_path .. "DM_DialogueLeveler_Specs.toml"
 
 ---------------------------------------------------------------------------------------------------

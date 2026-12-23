@@ -19,7 +19,9 @@ if not reaper.ImGui_GetBuiltinPath then
 end
 
 local dir = script_dir()
-package.path = dir .. 'lib/?.lua;' .. reaper.ImGui_GetBuiltinPath() .. '/?.lua;' .. package.path
-local ImGui = require('imgui')('0.10')
+package.path = dir .. 'lib/?.lua;' .. package.path
+local UI = dofile(dir .. '../../Lib/DM_UI.lua')
+local ImGui = UI.imgui('0.10')
+require('sheet.theme').init(UI)
 
 require('sheet.app').run(ImGui, dir)
