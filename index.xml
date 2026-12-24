@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<index version="1" name="Reaper Toolbox">
+  <category name="Toolbox">
+    <reapack name="DM_Toolbox.lua" type="script" desc="Reaper Toolbox">
+      <metadata>
+        <description><![CDATA[{\rtf1\ansi\deff0{\fonttbl{\f0 \fswiss Helvetica;}{\f1 \fmodern Courier;}}
+{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
+\widowctrl\hyphauto
+
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 Reaper Toolbox\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 A collection of REAPER scripts for sound design, dialogue, MIDI and session work.\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 The scripts with an interface need ReaImGui (ReaTeam Extensions repository).\par}
+}
+]]></description>
+        <link rel="website" href="https://github.com/AnthonyDeneyer/Reaper-Toolbox">GitHub</link>
+      </metadata>
+      <version name="0.1.0" author="Anthony Deneyer" time="2026-12-24T22:35:50Z">
+        <changelog><![CDATA[- First public version: 15 scripts in one package
+- Dialogue: DialogueLeveler (batch leveling and QC)
+- FX: FX Link (links several instances of the same plugin)
+- Items: Reposition, Randomize envelope, Render in place, Shepard Tone, Trim from Anchor
+- Markers: Add at start of selected items
+- MIDI: MIDI Performance Editor (MPE), MIDI to Sheet Music
+- Session: Prepare Video Regions
+- Subproject: Rename Pieces
+- Takes: Align stretch markers to markers, Reset gain to 0dB
+- Tracks: Create bus above selected tracks and send to it
+- First version]]></changelog>
+        <source main="main" file="../Dialogue/DM_DialogueLeveler/DM_DialogueLeveler.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Dialogue/DM_DialogueLeveler/DM_DialogueLeveler.lua</source>
+        <source main="main" file="../FX/DM_FX_Link/DM_FX_Link.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/FX/DM_FX_Link/DM_FX_Link.lua</source>
+        <source file="../FX/DM_FX_Link/DM_FX_Link_Core.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/FX/DM_FX_Link/DM_FX_Link_Core.lua</source>
+        <source file="../FX/DM_FX_Link/DM_FX_Link_GUI.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/FX/DM_FX_Link/DM_FX_Link_GUI.lua</source>
+        <source main="main" file="../Items/DM_Items - Randomize envelope.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Items/DM_Items%20-%20Randomize%20envelope.lua</source>
+        <source main="main" file="../Items/DM_Items - Render in place selected items.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Items/DM_Items%20-%20Render%20in%20place%20selected%20items.lua</source>
+        <source main="main" file="../Items/DM_Items - Reposition.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Items/DM_Items%20-%20Reposition.lua</source>
+        <source main="main" file="../Items/DM_Items - Shepard Tone.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Items/DM_Items%20-%20Shepard%20Tone.lua</source>
+        <source main="main" file="../Items/DM_Items - Trim from Anchor.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Items/DM_Items%20-%20Trim%20from%20Anchor.lua</source>
+        <source file="../Lib/DM_UI.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Lib/DM_UI.lua</source>
+        <source main="main" file="../Markers/DM_Markers - Add at start of selected items.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Markers/DM_Markers%20-%20Add%20at%20start%20of%20selected%20items.lua</source>
+        <source main="main" file="../MIDI/DM_MIDI_PerformanceEditor/DM_MIDI_PerformanceEditor.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/DM_MIDI_PerformanceEditor/DM_MIDI_PerformanceEditor.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/app.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/app.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/engrave.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/engrave.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/notation.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/notation.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/smufl.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/smufl.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/source.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/source.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/theme.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/theme.lua</source>
+        <source file="../MIDI/SBS_Midi to Sheet Music/lib/sheet/viewkeys.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/lib/sheet/viewkeys.lua</source>
+        <source main="main" file="../MIDI/SBS_Midi to Sheet Music/SBS_Midi to Sheet Music.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/MIDI/SBS_Midi%20to%20Sheet%20Music/SBS_Midi%20to%20Sheet%20Music.lua</source>
+        <source main="main" file="../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Session/DM_Session%20-%20Prepare%20Video%20Regions/DM_Session%20-%20Prepare%20Video%20Regions.lua</source>
+        <source file="../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions_Core.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Session/DM_Session%20-%20Prepare%20Video%20Regions/DM_Session%20-%20Prepare%20Video%20Regions_Core.lua</source>
+        <source file="../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions_GUI.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Session/DM_Session%20-%20Prepare%20Video%20Regions/DM_Session%20-%20Prepare%20Video%20Regions_GUI.lua</source>
+        <source main="main" file="../Subproject/DM_Subproject - Rename Pieces.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Subproject/DM_Subproject%20-%20Rename%20Pieces.lua</source>
+        <source main="main" file="../Takes/DM_Takes - Align stretch markers to markers.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Takes/DM_Takes%20-%20Align%20stretch%20markers%20to%20markers.lua</source>
+        <source main="main" file="../Takes/DM_Takes - Reset gain to 0dB.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Takes/DM_Takes%20-%20Reset%20gain%20to%200dB.lua</source>
+        <source main="main" file="../Tracks/DM_Tracks - Create bus above selected tracks and send to it.lua">https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/5a397cc8510935c81f981b20a5a6714e8f9ba494/Tracks/DM_Tracks%20-%20Create%20bus%20above%20selected%20tracks%20and%20send%20to%20it.lua</source>
+      </version>
+    </reapack>
+  </category>
+</index>
