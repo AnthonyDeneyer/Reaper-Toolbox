@@ -447,7 +447,8 @@ function GUI.Draw(state, Core)
         reaper.ImGui_End(ctx)
     end
 
-    state.isOpen = open
+    -- Keep the false set by Apply / Cancel: `open` only reflects the window close button
+    state.isOpen = state.isOpen and open
 
     return state.isOpen
 end
