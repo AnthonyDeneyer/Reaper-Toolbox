@@ -1,7 +1,17 @@
 -- @description Reaper Toolbox
 -- @author Anthony Deneyer
--- @version 0.0.0
+-- @version 0.1.0
 -- @changelog
+--   - First public version: 15 scripts in one package
+--   - Dialogue: DialogueLeveler (batch leveling and QC)
+--   - FX: FX Link (links several instances of the same plugin)
+--   - Items: Reposition, Randomize envelope, Render in place, Shepard Tone, Trim from Anchor
+--   - Markers: Add at start of selected items
+--   - MIDI: MIDI Performance Editor (MPE), MIDI to Sheet Music
+--   - Session: Prepare Video Regions
+--   - Subproject: Rename Pieces
+--   - Takes: Align stretch markers to markers, Reset gain to 0dB
+--   - Tracks: Create bus above selected tracks and send to it
 --   - First version
 -- @metapackage
 -- @provides
