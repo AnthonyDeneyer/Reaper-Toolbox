@@ -8,3 +8,14 @@ Thumbs.db
 
 # Loudness specs: local only, never commit
 DM_DialogueLeveler_Specs*
+
+# Private dev files
+.devgit/
+_bmad/
+_bmad-output/
+CLAUDE.md
+tools/
+dev-sync.bat
+release.bat
+reapack-check.bat
+.reapack-index.conf

@@ -1,0 +1,41 @@
+-- @description Reaper Toolbox
+-- @author Anthony Deneyer
+-- @version 0.0.0
+-- @changelog
+--   - First version
+-- @metapackage
+-- @provides
+--   [main] ../Dialogue/DM_DialogueLeveler/DM_DialogueLeveler.lua
+--   [main] ../FX/DM_FX_Link/DM_FX_Link.lua
+--   [nomain] ../FX/DM_FX_Link/DM_FX_Link_Core.lua
+--   [nomain] ../FX/DM_FX_Link/DM_FX_Link_GUI.lua
+--   [main] ../Items/DM_Items - Randomize envelope.lua
+--   [main] ../Items/DM_Items - Render in place selected items.lua
+--   [main] ../Items/DM_Items - Reposition.lua
+--   [main] ../Items/DM_Items - Shepard Tone.lua
+--   [main] ../Items/DM_Items - Trim from Anchor.lua
+--   [nomain] ../Lib/DM_UI.lua
+--   [main] ../Markers/DM_Markers - Add at start of selected items.lua
+--   [main] ../MIDI/DM_MIDI_PerformanceEditor/DM_MIDI_PerformanceEditor.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/app.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/engrave.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/notation.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/smufl.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/source.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/theme.lua
+--   [nomain] ../MIDI/SBS_Midi to Sheet Music/lib/sheet/viewkeys.lua
+--   [main] ../MIDI/SBS_Midi to Sheet Music/SBS_Midi to Sheet Music.lua
+--   [main] ../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions.lua
+--   [nomain] ../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions_Core.lua
+--   [nomain] ../Session/DM_Session - Prepare Video Regions/DM_Session - Prepare Video Regions_GUI.lua
+--   [main] ../Subproject/DM_Subproject - Rename Pieces.lua
+--   [main] ../Takes/DM_Takes - Align stretch markers to markers.lua
+--   [main] ../Takes/DM_Takes - Reset gain to 0dB.lua
+--   [main] ../Tracks/DM_Tracks - Create bus above selected tracks and send to it.lua
+-- @link GitHub https://github.com/AnthonyDeneyer/Reaper-Toolbox
+-- @about
+--   # Reaper Toolbox
+--
+--   A collection of REAPER scripts for sound design, dialogue, MIDI and session work.
+--
+--   The scripts with an interface need ReaImGui (ReaTeam Extensions repository).

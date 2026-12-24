@@ -22,6 +22,13 @@ A collection of REAPER scripts for sound design, dialogue, MIDI and session work
 
 ## Installation
 
-1. Download or clone the whole repository and keep its folder structure: the scripts with an interface need the `Lib` folder.
-2. For the scripts marked "yes" in the ReaImGui column, install ReaImGui through ReaPack (ReaTeam Extensions repository).
-3. In REAPER: *Actions > Show action list > New action > Load ReaScript*, then choose the script's `.lua` file.
+With [ReaPack](https://reapack.com/) (recommended, includes updates):
+
+1. *Extensions > ReaPack > Import repositories*, then paste:
+   ```
+   https://github.com/AnthonyDeneyer/Reaper-Toolbox/raw/main/index.xml
+   ```
+2. *Extensions > ReaPack > Browse packages*, then install **Reaper Toolbox**. All the scripts appear in the action list.
+3. For the scripts marked "yes" in the ReaImGui column, also install ReaImGui (ReaTeam Extensions repository).
+
+Manually: download the whole repository, keep its folder structure (the scripts with an interface need the `Lib` folder), then load the `.lua` files with *Actions > Show action list > New action > Load ReaScript*.
