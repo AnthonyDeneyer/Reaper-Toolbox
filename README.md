@@ -1,6 +1,6 @@
 # Reaper Toolbox
 
-A collection of REAPER scripts. A single repo, one folder per category.
+A collection of REAPER scripts for sound design, dialogue, MIDI and session work.
 
 | Script | Purpose | ReaImGui |
 |---|---|---|
@@ -22,39 +22,6 @@ A collection of REAPER scripts. A single repo, one folder per category.
 
 ## Installation
 
-In REAPER: *Actions > Show action list > New action > Load ReaScript*, then choose the `.lua` file.
-Install ReaImGui through ReaPack (ReaTeam Extensions repository).
-
-The Dialogue Leveler specs (`DM_DialogueLeveler_Specs.toml`) stay local and are ignored by git.
-If the file is missing, the script creates one with its default values on first launch.
-
-## Shared look (ReaImGui)
-
-All ReaImGui tools get the DM-XYZ-Pad look from `Lib/DM_UI.lua`, which must be shipped with them.
-This file is a **copy**: the source is the `DemuteReaImGui` repo, whose `sync.ps1` updates the copy. Do not edit it here.
-
-```lua
-local dir = debug.getinfo(1, 'S').source:match('^@?(.*[\\/])')
-local UI = dofile(dir .. '../Lib/DM_UI.lua')   -- '../../Lib/' from a subfolder
-local ImGui = UI.imgui('0.10')                 -- instead of require('imgui')('0.10')
-```
-
-## Conventions
-
-- **Name**: `DM_<Category> - <Action>.lua`, in the `<Category>/` folder.
-- **Multiple files**: a subfolder named after the script, inside its category.
-- **Header**: `@description`, `@author`, `@version`, `@about`; `@noindex` for modules.
-- **Commits**: start with the script name, e.g. `DM_Items - Trim from Anchor: fix ...`.
-- **Branches**: temporary, one per change (`trim-from-anchor/fix-xyz`), merged into `main`.
-
-History of a single script:
-
-```
-git log -- "Items/DM_Items - Trim from Anchor.lua"
-```
-
-## Imported history
-
-`DM_DialogueLeveler` (`ReaDialogLeveler` repo), `DM_Session - Prepare Video Regions`
-(`Reaper Video Setter` repo) and `DM_MIDI_PerformanceEditor` (local repo) were imported with all their commits. The original hash
-is in the `Imported-From` line of each message.
+1. Download or clone the whole repository and keep its folder structure: the scripts with an interface need the `Lib` folder.
+2. For the scripts marked "yes" in the ReaImGui column, install ReaImGui through ReaPack (ReaTeam Extensions repository).
+3. In REAPER: *Actions > Show action list > New action > Load ReaScript*, then choose the script's `.lua` file.
